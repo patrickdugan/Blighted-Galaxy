@@ -4,6 +4,30 @@ A recovery project for the lost Rust-based Blighted Galaxy game, preserving its 
 
 The earlier local engine was lost in 2026. This code is a clean-room reconstruction. The surviving 94 pages of source material, approximately 34,000 whitespace-delimited words, are archived as text transcriptions in [recovery/](recovery/README.md).
 
+## Arcade Pixel Physics, Darksynth OST, 12 Pixel-Art Monsters & 5 Canon Campaigns
+
+The playable `blighted-galaxy` executable now features a full **2D arcade pixel-physics layer**, a **procedural Carpenter Brut–inspired darksynth soundtrack & live EQ engine**, **12 animated nearest-neighbor pixel-art monsters & hero craft** (plus 5 animated M3 boxing morph forms), and **5 playable 6-chapter story campaigns** adapted from the author's *Blighted Galaxy* canon:
+
+- **5 Playable Campaigns (`F1` or `--campaign <slug>`):**
+  - `wicker-dynasty` — *The Wicker Dynasty* (Episodes XVII–XXII, default)
+  - `harrowing-of-amicus` — *Harrowing of Amicus* (Episodes VIII–X)
+  - `perseus-gotterdammerung` — *Perseus Gotterdammerung* (Episodes XI–XVI)
+  - `white-dwarf-shotgun` — *White Dwarf Super Shotgun* (Episodes XX–XXI)
+  - `big-rippers` — *Big Rippers: Phantom Horizon* (T+33.2 Gyr, Layers 0–5, adapted from *Big Rippers*)
+- **12 Animated Pixel-Art Monsters & Interactive Bestiary (`F2` or `--demo-bestiary`):** Browse the full animated roster (*Blight Swarm Avatar*, *Great Aunt Weena*, *Abomination Bomber*, *Officer Mike Thing*, *Jenkins Swarm Drone*, *Sauronoid Dragon*, *Gozer Web Array*, *Titan Colossus*, *Great Library Archon*, *Big Ripper Leviathan*, *Drummer Cruiser*, *Alfonso's Vishnu*) and press **`Enter`** to test-fight any monster immediately.
+- **Procedural Darksynth Soundtrack & SFX (`F7` mute, `F8` cycle track, `[` / `]` volume):** Pure-Rust 44.1 kHz stereo DSP (PolyBLEP supersaw bass, sidechained 80s kick, gated snare, gothic organ/brass, vibrato lead, retro-wave arp, 15 arcade SFX, live 16-band spectrum HUD) with 5 original tracks (*Run, Timmy, Run!*, *Chamber of Guf*, *Blighted Horizon*, *Kamehameha Funk*, *Planck Overdrive*). Live Windows audio streams via `winmm`; headless/CI runs fall back cleanly with zero external audio library dependencies.
+- **2D Arcade Pixel Physics & Abilities:** GPU-batched gravitational & velocity-inherited pixel debris (`3,600` particle pool), hit-stop micro-freeze, directional screen shake, stepped shockwaves, floating damage/combo numbers, animated pixel black hole & cracking white dwarf, **`Shift`** Magneto-Overdrive Boost, and **`F`** Hawking EMP Counter-Pulse.
+
+~~~sh
+cargo run --release -- --campaign big-rippers
+cargo run --release -- --campaign white-dwarf-shotgun --demo-mission 9 --snapshot-overworld bg-shotgun.png
+cargo run --release -- --demo-campaigns --snapshot-overworld bg-campaigns.png
+cargo run --release -- --demo-bestiary --snapshot-overworld bg-bestiary.png
+cargo run --release -- --export-ost ./ost_wavs
+~~~
+
+See the full design and provenance report in [Arcade Pixel Physics, Darksynth OST, Monsters & Campaigns](workpapers/strategy/ARCADE_SYNTH_MONSTERS_CAMPAIGNS.md).
+
 ## Strategic campaign (BG-STR-06) & M3 Contact Boxing
 
 The galactic map and SI physics encounters now share a deterministic strategic campaign with **Episodes XVII–XXII** progression, a **causal Patricia Trie world simulation**, **Great Aunt Weena's autonomous industrial/Guf planner**, **Convoy Escort** & **0.76c Halo Strike** tactical encounters, **Save Schema v3** (with clean v2 migration), and **M3 Transhuman Close-Contact Boxing & Morphogenesis**.

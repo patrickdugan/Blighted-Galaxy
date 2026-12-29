@@ -505,3 +505,9 @@ pub mod sph_three_moment;
 
 // BG-PHY-27: radially graded unequal-mass antipodal shells and angular glass.
 pub mod sph_graded_seed;
+
+// BG-ARC-01: procedural darksynth soundtrack, pixel-art monster atlas, arcade pixel physics & multi-campaign engine.
+pub mod synth_audio;
+pub mod pixel_sprites;
+pub mod arcade_fx;
+pub mod campaigns;

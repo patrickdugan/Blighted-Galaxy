@@ -12,10 +12,13 @@
 //! WASD/arrows pan, wheel/Z/X zoom, right drag pan, F focus wavefront,
 //! C galactic center, O Orion; G galactic grid, L local sector stencils,
 //! B toggle Blight; 1/2 encounters; Tab/3 return to overworld.
+use crate::arcade_fx::{draw_arcade_panel, draw_synth_hud_bar, lerp_color};
+use crate::campaigns::{build_campaign, campaign_initial_camera, CampaignId, CampaignProgress};
 use crate::overworld::{
     self,Front,GalacticNavModel,MAP_EXTENT_LY,ORION_OUTBREAK,
     SectorStatus,SOL,WAYPOINTS,
 };
+use crate::synth_audio::AudioTelemetry;
 use crate::V2;
 use crate::strategy::{StrategicState,Project,Faction,TacticalKind,TacticalOutcome};
 use crate::mission::MissionProfile;
@@ -23,15 +26,21 @@ use crate::guf_geometry;
 use macroquad::prelude::*;
 use std::f64::consts::{PI,TAU};
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OverworldUiAction {
+    OpenCampaigns,
+    OpenBestiary,
+}
+
 const TEX_SIZE:u16=1152;
 const GALAXY_DIAMETER_LY:f64=2.0*MAP_EXTENT_LY;
-const PANEL_WIDTH:f32=338.0;
 const BG:Color=Color::new(0.005,0.007,0.017,1.0);
 const BLUE:Color=Color::new(0.37,0.65,0.88,1.0);
 const CYAN:Color=Color::new(0.43,0.86,0.94,1.0);
 const GOLD:Color=Color::new(0.95,0.79,0.48,1.0);
-const REDDIM:Color=Color::new(0.78,0.17,0.17,1.0);
-const BONE:Color=Color::new(0.83,0.84,0.80,1.0);
+const REDDIM:Color=Color::new(0.86,0.19,0.28,1.0);
+const MAGENTA_UI:Color=Color::new(1.0,0.24,0.62,1.0);
+const BONE:Color=Color::new(0.86,0.88,0.86,1.0);
 
 #[derive(Clone,Copy)]
 struct Random(u64);
@@ -290,6 +299,8 @@ fn shadow_text(label:&str,x:f32,y:f32,size:f32,c:Color){
 pub struct OverworldNav {
     pub model:GalacticNavModel,
     pub strategy:StrategicState,
+    pub campaign_id:CampaignId,
+    pub campaign:CampaignProgress,
     strategy_visible:bool,
     center:V2,
     zoom:f32,
@@ -306,6 +317,7 @@ pub struct OverworldNav {
     dragging:Option<Vec2>,
     encounter_notice:Option<String>,
     convoy_origin:Option<usize>,
+    pending_ui_action:Option<OverworldUiAction>,
 }
 impl Default for OverworldNav{
     fn default()->Self{Self::new()}
@@ -320,7 +332,10 @@ impl OverworldNav{
         blight.set_filter(FilterMode::Linear);
         Self{
             model:GalacticNavModel::default(),
-            strategy,strategy_visible:true,
+            strategy,
+            campaign_id:CampaignId::WickerDynasty,
+            campaign:CampaignProgress::new(CampaignId::WickerDynasty),
+            strategy_visible:true,
             center:V2::new(-500.0,-8_000.0),
             zoom:1.0,base,blight,
             last_front_bucket:100,last_territory_revision:0,
@@ -328,7 +343,35 @@ impl OverworldNav{
             show_help:false,selected:Some(SOL),
             selected_name:Some("SOL / ORION SPUR"),
             dragging:None,encounter_notice:None,convoy_origin:None,
+            pending_ui_action:None,
         }
+    }
+    pub fn load_campaign(&mut self, id: CampaignId) {
+        let (nav, strat, prog) = build_campaign(id);
+        let spec = id.spec();
+        let (cam_center, cam_zoom) = campaign_initial_camera(id);
+        self.model = nav;
+        self.strategy = strat;
+        self.campaign_id = id;
+        self.campaign = prog;
+        self.center = cam_center;
+        self.zoom = cam_zoom;
+        self.local_grid = matches!(id, CampaignId::HarrowingOfAmicus | CampaignId::WhiteDwarfShotgun);
+        self.selected = self.model.destination;
+        let site = spec.start_site.min(WAYPOINTS.len() - 1);
+        self.selected_name = Some(WAYPOINTS[site].name);
+        self.convoy_origin = None;
+        self.encounter_notice = Some(format!("CAMPAIGN LOADED: {}", spec.title));
+        self.last_front_bucket = -1;
+        self.last_territory_revision = u64::MAX;
+        self.refresh_occupation();
+    }
+    pub fn take_ui_action(&mut self) -> Option<OverworldUiAction> {
+        self.pending_ui_action.take()
+    }
+    pub fn site_label(&self, idx: usize) -> &'static str {
+        let base = self.strategy.systems.get(idx).map_or("SECTOR", |s| s.name);
+        self.campaign_id.site_display_name(idx, base)
     }
     /// Region detail view: the 10-kly ring spans most of the viewport.
     /// Also used by the actual-frame screenshot regression.
@@ -337,8 +380,19 @@ impl OverworldNav{
         self.zoom=3.7;
         self.local_grid=true;
     }
+    fn panel_width(&self)->f32{
+        (screen_width()*0.25).clamp(290.0,342.0)
+    }
     fn map_width(&self)->f32{
-        (screen_width()-PANEL_WIDTH).max(500.0)
+        (screen_width()-self.panel_width()).max(440.0)
+    }
+    fn campaign_button_rect(&self)->Rect{
+        let mw=self.map_width();
+        Rect::new((mw-308.0).max(380.0),14.0,144.0,30.0)
+    }
+    fn bestiary_button_rect(&self)->Rect{
+        let mw=self.map_width();
+        Rect::new((mw-156.0).max(532.0),14.0,144.0,30.0)
     }
     fn viewport_center(&self)->Vec2{
         vec2(self.map_width()*0.5,screen_height()*0.5+10.0)
@@ -385,6 +439,9 @@ impl OverworldNav{
     pub fn import_campaign(&mut self,nav:GalacticNavModel,strategy:StrategicState){
         self.model=nav;
         self.strategy=strategy;
+        self.campaign_id=CampaignId::WickerDynasty;
+        self.campaign=CampaignProgress::new(CampaignId::WickerDynasty);
+        let _=self.campaign.evaluate(&self.strategy);
         self.convoy_origin=None;
         self.encounter_notice=None;
         self.selected=self.model.destination;
@@ -402,11 +459,19 @@ impl OverworldNav{
         self.encounter_notice=Some(match self.strategy.resolve_tactical(site,kind,result){
             Ok(message)=>message,Err(reason)=>reason.into(),
         });
+        let news=self.campaign.evaluate(&self.strategy);
+        if let Some(last)=news.last(){
+            self.encounter_notice=Some(last.clone());
+        }
         self.refresh_occupation();
     }
     pub fn boxing_result(&mut self,debrief:crate::morph_boxing::BoxingDebrief){
         let message=self.strategy.record_boxing_debrief(debrief);
         self.encounter_notice=Some(message);
+        let news=self.campaign.evaluate(&self.strategy);
+        if let Some(last)=news.last(){
+            self.encounter_notice=Some(last.clone());
+        }
         self.refresh_occupation();
     }
     fn refresh_occupation(&mut self){
@@ -604,15 +669,23 @@ impl OverworldNav{
         }else{self.dragging=None;}
         if is_mouse_button_pressed(MouseButton::Left) &&
             mouse.x<self.map_width() {
-            if let Some(index)=self.waypoint_at(mouse){
+            let camp_btn=self.campaign_button_rect();
+            let best_btn=self.bestiary_button_rect();
+            if camp_btn.contains(mouse) {
+                self.pending_ui_action=Some(OverworldUiAction::OpenCampaigns);
+            }else if best_btn.contains(mouse) {
+                self.pending_ui_action=Some(OverworldUiAction::OpenBestiary);
+            }else if let Some(index)=self.waypoint_at(mouse){
                 self.selected=Some(WAYPOINTS[index].pos);
                 self.selected_name=Some(WAYPOINTS[index].name);
             }else{
                 self.selected=Some(self.screen_to_world(mouse));
                 self.selected_name=None;
             }
-            if let Some(selected)=self.selected{
-                self.model.choose(selected);
+            if self.pending_ui_action.is_none(){
+                if let Some(selected)=self.selected{
+                    self.model.choose(selected);
+                }
             }
         }
         if is_key_pressed(KeyCode::Enter) {
@@ -635,12 +708,13 @@ impl OverworldNav{
             self.strategy.weena_autonomy=weena_auto;
             self.convoy_origin=None;
         }else{self.strategy.advance_to(self.model.year);}
+        let _=self.campaign.evaluate(&self.strategy);
         if let Some(p)=self.model.last_arrival.take(){
-            let near=WAYPOINTS.iter()
-                .find(|site|(site.pos-p).len()<500.0);
+            let near=WAYPOINTS.iter().enumerate()
+                .find(|(_,site)|(site.pos-p).len()<500.0);
             self.encounter_notice=Some(match near {
-                Some(site)=>format!("ARRIVED: {} / encounter available",
-                    site.name),
+                Some((idx,site))=>format!("ARRIVED: {} / encounter available",
+                    self.campaign_id.site_display_name(idx, site.name)),
                 None=>"ARRIVED: uncharted sector / survey ready".into(),
             });
         }
@@ -739,14 +813,18 @@ impl OverworldNav{
                 .unwrap_or(4.8),1.15,tone);
             draw_circle(p.x,p.y,1.6,tone);
             if selected||self.zoom>1.3||idx==0||idx==5 {
-                let short=match idx{
-                    0=>"SOL",1=>"AMICUS",2=>"OLYMPUS",
-                    3=>"GREAT LIBRARY",4=>"OUTER ARM",
-                    5=>"BEL-AIR",6=>"NEBULAR WASTES",
-                    7=>"PERSEUS FRONT",_=>"CANIS EXODUS",
+                let short=if self.campaign_id==CampaignId::BigRippersEschaton {
+                    self.site_label(idx)
+                }else{
+                    match idx{
+                        0=>"SOL",1=>"AMICUS",2=>"OLYMPUS",
+                        3=>"GREAT LIBRARY",4=>"OUTER ARM",
+                        5=>"BEL-AIR",6=>"NEBULAR WASTES",
+                        7=>"PERSEUS FRONT",_=>"CANIS EXODUS",
+                    }
                 };
                 shadow_text(short,p.x+9.0,p.y-7.0,14.0,
-                    translucent(tone,0.83));
+                    translucent(tone,0.88));
             }
         }
         if self.strategy_visible {
@@ -846,82 +924,113 @@ impl OverworldNav{
         draw_circle_lines(pos.x,pos.y,13.0,1.0,
             Color::new(0.52,0.85,0.96,0.60));
     }
-    fn draw_logo(&self){
-        let x=24.0;let y=48.0;
-        // Four offset passes evoke early-1990s metallic game typography.
-        shadow_text("BLIGHTED GALAXY",x+3.0,y+4.0,42.0,
-            Color::new(0.42,0.08,0.10,1.0));
-        shadow_text("BLIGHTED GALAXY",x,y,42.0,
-            Color::new(0.83,0.85,0.86,1.0));
-        draw_line(x,y+8.0,x+368.0,y+8.0,2.1,
-            Color::new(0.77,0.19,0.20,0.67));
-        // Scattered crimson points descending from the title are
-        // tiny blighted stars. They should read as blood spatter only
-        // from a distance. Sparse on purpose.
+    fn draw_logo(&self,audio:&AudioTelemetry){
+        let x=22.0;let y=42.0;
+        let kick=audio.kick_env;
+        let accent_arr=self.campaign_id.spec().accent_rgb;
+        let accent=Color::new(accent_arr[0],accent_arr[1],accent_arr[2],1.0);
+        // Retro 80s darksynth metallic title glow pulsing gently with the kick drum.
+        shadow_text("BLIGHTED GALAXY",x+3.0,y+3.0,38.0,
+            lerp_color(Color::new(0.45,0.06,0.14,1.0),MAGENTA_UI,kick*0.55));
+        shadow_text("BLIGHTED GALAXY",x,y,38.0,
+            Color::new(0.90,0.92,0.96,1.0));
+        draw_line(x,y+7.0,x+336.0,y+7.0,2.2,
+            lerp_color(Color::new(0.82,0.18,0.28,0.75),accent,kick*0.45));
         let mut rng=Random::new(0xB100D_5EED);
-        for _ in 0..49 {
-            let px=x+rng.unit() as f32*365.0;
-            let py=y+9.0+rng.unit().powi(3) as f32*52.0;
-            let power=0.28+0.55*rng.unit() as f32;
-            draw_circle(px,py,0.45+rng.unit() as f32*0.42,
-                Color::new(0.89,0.12,0.13,power));
+        for _ in 0..42 {
+            let px=x+rng.unit() as f32*334.0;
+            let py=y+8.0+rng.unit().powi(3) as f32*36.0;
+            let power=0.30+0.55*rng.unit() as f32;
+            draw_rectangle(px,py,1.5,1.5,Color::new(0.95,0.14,0.22,power));
         }
-        shadow_text("THE ORION INFECTION / GALACTIC HISTORIOGRAPHY",
-            x,y+39.0,13.0,
-            Color::new(0.75,0.79,0.85,0.64));
+        shadow_text(self.campaign_id.spec().era_label,
+            x,y+26.0,13.5,translucent(accent,0.88));
+
+        // Top-right clickable arcade buttons on the map canvas
+        let camp_btn=self.campaign_button_rect();
+        let best_btn=self.bestiary_button_rect();
+        let mouse=vec2(mouse_position().0,mouse_position().1);
+        for (rect,label,col) in [
+            (camp_btn,"[F1] CAMPAIGNS (5)",GOLD),
+            (best_btn,"[F2] MONSTERS (12)",MAGENTA_UI),
+        ]{
+            let hov=rect.contains(mouse);
+            let border=if hov {WHITE} else {col};
+            draw_arcade_panel(rect.x,rect.y,rect.w,rect.h,border,if hov {0.96} else {0.86});
+            draw_text(label,rect.x+8.0,rect.y+20.0,14.0,if hov {WHITE} else {col});
+        }
     }
-    fn panel_line(&self,text:&str,x:f32,y:f32,tone:Color){
-        draw_text(text,x,y,17.0,tone);
+    fn panel_line(&self,text:&str,x:f32,y:f32,size:f32,tone:Color){
+        draw_text(text,x,y,size,tone);
     }
-    fn draw_sidebar(&self){
+    fn clip_text(text:&str,max_px:f32,font_px:f32)->String {
+        if measure_text(text,None,font_px.round() as u16,1.0).width<=max_px {
+            return text.to_string();
+        }
+        let mut out=String::new();
+        for ch in text.chars(){
+            let mut probe=out.clone();
+            probe.push(ch);
+            probe.push_str("...");
+            if measure_text(&probe,None,font_px.round() as u16,1.0).width>max_px {
+                break;
+            }
+            out.push(ch);
+        }
+        out.push_str("...");
+        out
+    }
+    fn draw_sidebar(&self,audio:&AudioTelemetry){
+        let sh=screen_height();
         let right=self.map_width();
         let w=screen_width()-right;
-        draw_rectangle(right,0.0,w,screen_height(),
-            Color::new(0.009,0.016,0.030,0.97));
-        draw_line(right,0.0,right,screen_height(),1.2,
-            Color::new(0.38,0.51,0.64,0.69));
-        let x=right+20.0;
-        let mut y=36.0;
-        shadow_text("GALACTIC NAVIGATION",x,y,23.0,BONE);
-        y+=21.0;
-        self.panel_line("JENKINS SWARMS / ORION FRONT",x,y,
-            translucent(REDDIM,0.94));
-        y+=37.0;
-        self.panel_line(&format!("SCENARIO T+{:>7.0} yr",
-            self.model.year),x,y,GOLD);
-        y+=27.0;
+        let accent_arr=self.campaign_id.spec().accent_rgb;
+        let accent=Color::new(accent_arr[0],accent_arr[1],accent_arr[2],1.0);
+        draw_rectangle(right,0.0,w,sh,Color::new(0.010,0.015,0.032,0.97));
+        draw_line(right,0.0,right,sh,1.4,
+            lerp_color(Color::new(0.38,0.56,0.78,0.75),MAGENTA_UI,audio.kick_env*0.45));
+
+        // Reserve bottom space cleanly for the Live Darksynth EQ bar + compact 2-line footer
+        let eq_h=66.0;
+        let footer_h=38.0;
+        let eq_y=sh-footer_h-eq_h-8.0;
+        let notice_y=eq_y-8.0;
+        let content_limit_y=notice_y-22.0;
+
+        let x=right+14.0;
+        let inner_w=(w-26.0).max(200.0);
+        // Responsive typography so ZERO overlap ever occurs from 600px to 1440px height!
+        let compact=sh<760.0;
+        let fs=if compact {14.5} else {16.5};
+        let hdr=if compact {16.0} else {18.5};
+        let step=if compact {17.5} else {22.0};
+
+        let mut y=if compact {26.0} else {32.0};
+        shadow_text("GALACTIC NAVIGATION",x,y,if compact {19.0} else {22.0},BONE);
+        y+=step*0.95;
+        self.panel_line(&Self::clip_text(self.campaign_id.spec().title,inner_w,fs-1.0),x,y,fs-1.0,accent);
+        y+=step*1.2;
+
+        self.panel_line(&format!("CLOCK  T+{:>7.0} yr ({:.0}/s)",self.model.year,self.model.rate_yr_per_second),x,y,fs,GOLD);
+        y+=step;
         let radius=self.model.front().reach_ly();
-        self.panel_line(&format!("CAUSAL LIMIT   {:>8.0} ly",
-            radius),x,y,BONE);
-        y+=26.0;
-        self.panel_line("EFFECTIVE FRONT       0.10 c",x,y,CYAN);
-        y+=25.0;
-        self.panel_line(&format!("CLOCK      {:>7.0} yr/s",
-            self.model.rate_yr_per_second),x,y,BLUE);
-        y+=20.0;
-        draw_line(x,y,right+w-16.0,y,0.7,
-            Color::new(0.61,0.69,0.79,0.30));
-        y+=28.0;
-        shadow_text("SELECTED RADIAL SECTOR",x,y,19.0,GOLD);
-        y+=26.0;
+        self.panel_line(&format!("CAUSAL {:>7.0} ly  (0.10 c)",radius),x,y,fs,CYAN);
+        y+=step*0.75;
+        draw_line(x,y,right+w-14.0,y,0.8,Color::new(0.55,0.68,0.85,0.32));
+        y+=step*1.05;
+
+        shadow_text("SELECTED RADIAL SECTOR",x,y,hdr,GOLD);
+        y+=step;
         let point=self.selected.unwrap_or(self.model.position);
         let sector=overworld::sector_of(point);
         let status=self.strategy.territory_status(point,self.model.front());
-        self.panel_line(&format!("LONGITUDE  {:03}-{:03} deg",
-            sector.galactic_angle_index*30,
-            (sector.galactic_angle_index+1)*30),x,y,BONE);
-        y+=25.0;
-        self.panel_line(&format!("GC RING    {:02} / 15,000 ly",
-            sector.galactic_ring_index),x,y,BONE);
-        y+=25.0;
-        self.panel_line(&format!("ORION RING {:02} / 2,000 ly",
-            sector.local_ring_index),x,y,CYAN);
-        y+=25.0;
-        self.panel_line(&format!("ORION AZ   {:02} / 24",
-            sector.local_angle_index),x,y,CYAN);
-        y+=25.0;
-        self.panel_line(&format!("FRONT      {}",
-            status.name()),x,y,
+        self.panel_line(&format!("LON {:03}-{:03}d  GC RING {:02}",
+            sector.galactic_angle_index*30,(sector.galactic_angle_index+1)*30,sector.galactic_ring_index),x,y,fs,BONE);
+        y+=step;
+        self.panel_line(&format!("ORION R{:02} AZ {:02}/24  {:.0} ly",
+            sector.local_ring_index,sector.local_angle_index,sector.from_outbreak_ly),x,y,fs,CYAN);
+        y+=step;
+        self.panel_line(&format!("FRONT  {}  (CORE {:.0} ly)",status.name(),sector.from_core_ly),x,y,fs,
             match status {
                 SectorStatus::Held=>REDDIM,
                 SectorStatus::Contested=>GOLD,
@@ -929,128 +1038,114 @@ impl OverworldNav{
                 SectorStatus::Reclaimed=>CYAN,
                 SectorStatus::Unaffected=>BONE,
             });
-        y+=24.0;
-        self.panel_line(&format!("FROM CORE  {:>8.0} ly",
-            sector.from_core_ly),x,y,BONE);
-        y+=23.0;
-        self.panel_line(&format!("FROM ORION {:>8.0} ly",
-            sector.from_outbreak_ly),x,y,BONE);
-        y+=24.0;
-        draw_line(x,y,right+w-16.0,y,0.7,
-            Color::new(0.61,0.69,0.79,0.30));
-        y+=27.0;
-        shadow_text("FLIGHT PLANNER",x,y,19.0,GOLD);
-        y+=26.0;
+        y+=step*0.75;
+        draw_line(x,y,right+w-14.0,y,0.8,Color::new(0.55,0.68,0.85,0.32));
+        y+=step*1.05;
+
+        shadow_text("FLIGHT PLANNER",x,y,hdr,GOLD);
+        y+=step;
         if let Some(leg)=self.model.travel {
-            self.panel_line(&format!("CRUISE  {:.2} c",leg.cruise_beta),
-                x,y,CYAN);y+=24.0;
-            self.panel_line(&format!("REMAIN  {:>8.0} yr",
-                leg.remaining_yr()),x,y,BONE);y+=24.0;
-            self.panel_line(&format!("PROPER  {:>8.0} yr",
-                leg.proper_elapsed_yr),x,y,CYAN);y+=24.0;
+            self.panel_line(&format!("CRUISE {:.2}c  REM {:.0} yr",leg.cruise_beta,leg.remaining_yr()),x,y,fs,CYAN);
+            y+=step;
+            self.panel_line(&format!("LEG PROPER {:.0} yr  TOT {:.0}",leg.proper_elapsed_yr,self.model.proper_time_total_yr),x,y,fs,BONE);
+            y+=step;
         }else if let Some(dest)=self.model.destination{
             let distance=(dest-self.model.position).len();
-            self.panel_line(&format!("DISTANCE {:>8.0} ly",distance),
-                x,y,BONE);y+=24.0;
-            self.panel_line(&format!("ETA @ .76c {:>8.0} yr",
-                distance/0.76),x,y,CYAN);y+=24.0;
-            self.panel_line("ENTER  COMMIT RELATIVISTIC LEG",
-                x,y,GOLD);y+=24.0;
+            self.panel_line(&format!("DIST {:.0} ly  ETA {:.0} yr @.76c",distance,distance/0.76),x,y,fs,BONE);
+            y+=step;
+            self.panel_line(&format!("ENTER: DEPART  | PROPER {:.0} yr",self.model.proper_time_total_yr),x,y,fs,CYAN);
+            y+=step;
         }else{
-            self.panel_line("CLICK GALAXY TO SELECT DESTINATION",
-                x,y,BONE);y+=24.0;
-            self.panel_line("ENTER DEPARTS AT 0.76 c",x,y,CYAN);y+=24.0;
+            self.panel_line("CLICK STAR + ENTER (0.76 c)",x,y,fs,CYAN);
+            y+=step;
+            self.panel_line(&format!("TOTAL PROPER {:.0} yr",self.model.proper_time_total_yr),x,y,fs,BLUE);
+            y+=step;
         }
-        self.panel_line(&format!("TOTAL PROPER {:>8.0} yr",
-            self.model.proper_time_total_yr),x,y,BLUE);
-        y+=30.0;
-        if let Some(title)=self.selected_name {
-            self.panel_line(title,x,y,GOLD);y+=21.0;
-            if let Some(s)=WAYPOINTS.iter().find(|s|s.name==title){
-                self.panel_line(s.source,x,y,BONE);y+=21.0;
-            }
-        }
-        if self.strategy_visible {
-            y+=16.0;
-            shadow_text("STRATEGIC SYSTEM",x,y,19.0,GOLD);y+=25.0;
+
+        if self.strategy_visible && y+step*4.0<content_limit_y {
+            y+=step*0.4;
+            draw_line(x,y,right+w-14.0,y,0.8,Color::new(0.55,0.68,0.85,0.32));
+            y+=step*1.05;
+            shadow_text("STRATEGIC SYSTEM",x,y,hdr,GOLD);
+            y+=step;
             if let Some(index)=self.strategy.nearest(point,500.0){
                 let s=&self.strategy.systems[index];
-                self.panel_line(s.owner.label(),x,y,CYAN);y+=23.0;
-                self.panel_line(&format!("IND {:.1}   E {:.0}  M {:.0}",s.industry,s.energy,s.material),x,y,BONE);y+=23.0;
+                let dname=self.site_label(index);
+                self.panel_line(&Self::clip_text(&format!("{} [{}]",dname,s.owner.label()),inner_w,fs),x,y,fs,CYAN);
+                y+=step;
+                self.panel_line(&format!("IND {:.1}  E {:.0}  M {:.0}  DEF {:.1}",s.industry,s.energy,s.material,s.defense),x,y,fs,BONE);
+                y+=step;
                 self.panel_line(&format!("HOLES {}  GUF {}  WARD {:.1}",
-                    s.kugelblitz,if s.array_node{"ON"}else{"OFF"},s.guf_ward),
-                    x,y,GOLD);y+=23.0;
-                self.panel_line(if (self.model.position-s.pos).len()<=500.0{
-                    "1 / 2: CAMPAIGN BATTLE READY"
-                }else{"TRAVEL HERE TO PLAY CAMPAIGN BATTLE"},x,y,CYAN);y+=23.0;
+                    s.kugelblitz,if s.array_node{"ON"}else{"OFF"},s.guf_ward),x,y,fs,GOLD);
+                y+=step;
             }
-            self.panel_line(&format!("GUF {:.0}%  WAVES {}  CARGO {}",
-                self.strategy.array_charged,self.strategy.signals.len(),
-                self.strategy.convoys.len()),x,y,BONE);y+=20.0;
-            self.panel_line(&format!("AUTO BLIGHT {}  WEENA {}",
-                if self.strategy.blight_autonomy{"ON"}else{"OFF"},
-                if self.strategy.weena_autonomy{"ON"}else{"OFF"}),x,y,REDDIM);y+=20.0;
-            self.panel_line(&format!("TRIE BRANCHES {} / COEX {:.0}%",
-                self.strategy.patricia_trie.branch_divergence_count(),
-                self.strategy.patricia_trie.average_coexist()*100.0),x,y,CYAN);
+            if y+step*2.5<=content_limit_y {
+                self.panel_line(&format!("GUF {:.0}%  WAVES {}  CARGO {}",
+                    self.strategy.array_charged,self.strategy.signals.len(),self.strategy.convoys.len()),x,y,fs,BONE);
+                y+=step;
+                self.panel_line(&format!("AUTO BLIGHT {}  WEENA {}",
+                    if self.strategy.blight_autonomy{"ON"}else{"OFF"},
+                    if self.strategy.weena_autonomy{"ON"}else{"OFF"}),x,y,fs,REDDIM);
+                y+=step;
+                self.panel_line(&format!("TRIE ROOTS {}  COEX {:.0}%",
+                    self.strategy.patricia_trie.branch_divergence_count(),
+                    self.strategy.patricia_trie.average_coexist()*100.0),x,y,fs,CYAN);
+            }
         }
-        let footer=screen_height()-168.0;
+
+        // Transient status notice cleanly above the EQ widget
         if let Some(msg)=&self.encounter_notice{
-            draw_text(msg,x,footer-18.0,14.5,CYAN);
+            let clipped=Self::clip_text(msg,inner_w,13.5);
+            draw_text(&clipped,x,notice_y,13.5,CYAN);
         }
-        draw_line(x,footer,right+w-16.0,footer,1.0,
-            Color::new(0.6,0.7,0.8,0.31));
-        let hints=[
-            "WASD / DRAG PAN  Z X ZOOM",
-            "F ORION  G L GRIDS  B DARK",
-            "SPACE PAUSE   Q/E TIME",
-            "I IND  K HOLE  U GUF  SH+P/P",
-            "V WEENA  J BLIGHT  Y HALO",
-            "M CONVOY  SH+M TRIE BROADCAST",
-            "N BLIGHT AUTO  SH+N WEENA AUTO",
-            "1 RKM  2 TIDAL  4 GUF  5 ESCORT",
-            "6 HALO  7 BOXING  F5/F9 SAVE",
-            "T STRATEGY   H HELP   ESC QUIT",
-        ];
-        for (i,line) in hints.iter().enumerate(){
-            draw_text(line,x,footer+16.0+i as f32*15.2,
-                14.0,Color::new(0.58,0.67,0.78,0.89));
-        }
+
+        // Live 16-bar Neon Darksynth Soundtrack Equalizer
+        draw_synth_hud_bar(x-4.0,eq_y,inner_w+8.0,eq_h,audio);
+
+        // Compact zero-overlap bottom keybind legend (press H for full reference)
+        let fy=sh-footer_h+12.0;
+        draw_text("1 RKM 2 TIDAL 4 GUF 5 ESC 6 HALO 7 BOX",x,fy,12.5,Color::new(0.72,0.82,0.94,0.92));
+        draw_text("I IND K HOLE M CONVOY SH+M TRIE H HELP",x,fy+16.0,12.5,Color::new(0.58,0.68,0.82,0.88));
     }
     fn draw_episode_banner(&self){
         let x=20.0;
-        let y=102.0;
-        let w=(self.map_width()-40.0).min(640.0).max(360.0);
-        draw_rectangle(x,y,w,52.0,Color::new(0.008,0.017,0.032,0.88));
-        draw_rectangle_lines(x,y,w,52.0,1.0,translucent(GOLD,0.45));
-        let done=self.strategy.episodes.completed_count();
-        if let Some(ep)=self.strategy.episodes.current_spec() {
-            shadow_text(
-                &format!("EPISODE {} ({done}/6): {}",ep.numeral,ep.title),
-                x+11.0,y+21.0,17.0,GOLD);
-            shadow_text(ep.staging_objective,x+11.0,y+41.0,14.0,CYAN);
+        let y=82.0;
+        let w=(self.map_width()-40.0).min(680.0).max(360.0);
+        let accent_arr=self.campaign_id.spec().accent_rgb;
+        let accent=Color::new(accent_arr[0],accent_arr[1],accent_arr[2],1.0);
+        draw_arcade_panel(x,y,w,54.0,accent,0.90);
+        let done=self.campaign.completed_count();
+        if let Some(ch)=self.campaign.current_chapter() {
+            let head=Self::clip_text(
+                &format!("CHAPTER {} ({done}/6): {}",ch.numeral,ch.title),
+                w-22.0,16.5);
+            let obj=Self::clip_text(ch.objective,w-22.0,13.5);
+            shadow_text(&head,x+11.0,y+21.0,16.5,GOLD);
+            shadow_text(&obj,x+11.0,y+42.0,13.5,CYAN);
         }else{
-            shadow_text("EPISODES XVII-XXII COMPLETE (6/6) / PATRICIA TRIE RECONCILED",
-                x+11.0,y+21.0,17.0,GOLD);
-            shadow_text("Campaign spine completed — sandbox and galactic simulation remain active.",
-                x+11.0,y+41.0,14.0,CYAN);
+            let head=Self::clip_text(
+                &format!("{} COMPLETE (6/6) - PRESS F1 FOR NEW CAMPAIGN",self.campaign_id.spec().title),
+                w-22.0,16.5);
+            shadow_text(&head,x+11.0,y+21.0,16.5,GOLD);
+            shadow_text("Campaign complete - sandbox & galactic Patricia Trie remain active.",
+                x+11.0,y+42.0,13.5,CYAN);
         }
     }
     fn draw_mission_briefing(&self){
         let Some(site)=self.selected.and_then(|p|self.strategy.nearest(p,500.0))
             else{return;};
         let s=&self.strategy.systems[site];
+        let dname=self.site_label(site);
         let x=20.0;
-        let y=screen_height()-190.0;
-        let w=(self.map_width()-38.0).max(350.0);
-        draw_rectangle(x,y,w,77.0,Color::new(0.008,0.018,0.035,0.93));
-        draw_rectangle_lines(x,y,w,77.0,1.0,translucent(BLUE,0.52));
+        let y=screen_height()-162.0;
+        let w=(self.map_width()-40.0).max(350.0);
+        draw_arcade_panel(x,y,w,74.0,BLUE,0.92);
         let onboard=(self.model.position-s.pos).len()<=500.0;
         let has_convoy=self.strategy.active_convoy_at_site(site).is_some();
         let has_halo=matches!(s.owner,Faction::Blight|Faction::Weena)
             && self.strategy.systems.iter().any(|sys|sys.owner==Faction::Drummers&&sys.kugelblitz>0);
         let state=if !onboard {
-            "ROUTE REQUIRED / SELECT SYSTEM + ENTER (7 SANDBOX BOXING)".to_string()
+            "ROUTE REQUIRED / CLICK + ENTER TO FLY HERE (7 SANDBOX BOXING)".to_string()
         }else if !self.strategy.tactical_ready(site){
             "SYSTEM REARMING / ENCOUNTERS ARE SANDBOX ONLY".to_string()
         }else{
@@ -1063,92 +1158,94 @@ impl OverworldNav{
             opts.push_str("  7 BOXING");
             opts
         };
-        shadow_text(&format!("CAMPAIGN TARGET: {}",s.name),
-            x+12.0,y+24.0,20.0,GOLD);
-        shadow_text(&state,x+12.0,y+45.0,16.0,
+        let head=Self::clip_text(&format!("CAMPAIGN TARGET: {dname}"),w-24.0,18.0);
+        let line1=Self::clip_text(&state,w-24.0,15.0);
+        shadow_text(&head,x+12.0,y+22.0,18.0,GOLD);
+        shadow_text(&line1,x+12.0,y+43.0,15.0,
             if onboard&&self.strategy.tactical_ready(site){CYAN}else{BONE});
-        if let Some((eta,beams,power))=self.strategy.incoming_guf(site){
-            shadow_text(&format!(
-                "INBOUND GUF {} BEAMS / {:.0} ATTACK / ETA T+{:.0} / WARD {:.1}",
-                beams,power,eta,s.guf_ward),x+12.0,y+65.0,15.0,REDDIM);
+        let detail=if let Some((eta,beams,power))=self.strategy.incoming_guf(site){
+            (format!("INBOUND GUF {} BEAMS / {:.0} ATTACK / ETA T+{:.0} / WARD {:.1}",
+                beams,power,eta,s.guf_ward),REDDIM)
         }else if let Some(origin)=self.convoy_origin{
-            shadow_text(&format!(
-                "CONVOY SOURCE {} / SELECT DRUMMER DESTINATION + M",
-                self.strategy.systems[origin].name),x+12.0,y+65.0,15.0,CYAN);
+            (format!("CONVOY SOURCE {} / SELECT DRUMMER DESTINATION + M",
+                self.site_label(origin)),CYAN)
         }else if let Some((assigned,aligned,ready))=self.strategy
             .guf_alignment_status(site).filter(|status|status.0>0){
-            shadow_text(&format!(
-                "GUF AIM {} MOUNTS / {} ALIGNED / READY T+{:.0}",
-                assigned,aligned,ready),x+12.0,y+65.0,15.0,GOLD);
+            (format!("GUF AIM {} MOUNTS / {} ALIGNED / READY T+{:.0}",
+                assigned,aligned,ready),GOLD)
         }else if let Some(p)=MissionProfile::from_strategy(
             &self.strategy,site,TacticalKind::Intercept){
-            shadow_text(&format!(
-                "ENEMY SHIELD {:.2e} J / FIRE {:.2}s / AMMO {} / ESCORTS {}",
-                p.enemy_shield_j,p.enemy_fire_interval_s,p.ammo_units,p.escort_count),
-                x+12.0,y+65.0,15.0,BLUE);
+            (format!("ENEMY SHIELD {:.2e} J / FIRE {:.2}s / AMMO {} / ESCORTS {}",
+                p.enemy_shield_j,p.enemy_fire_interval_s,p.ammo_units,p.escort_count),BLUE)
         }else{
             let rearm=self.strategy.tactical_rearm_remaining(site).unwrap_or(0.0);
-            shadow_text(&format!(
-                "INDUSTRY {:.1} / DEFENSE {:.1} / REARM {:.0} galactic yr",
-                s.industry,s.defense,rearm),x+12.0,y+65.0,15.0,BLUE);
-        }
+            (format!("INDUSTRY {:.1} / DEFENSE {:.1} / REARM {:.0} galactic yr",
+                s.industry,s.defense,rearm),BLUE)
+        };
+        shadow_text(&Self::clip_text(&detail.0,w-24.0,14.5),x+12.0,y+63.0,14.5,detail.1);
     }
     fn timeline(&self){
-        let x=23.0;
-        let y=screen_height()-34.0;
-        let length=(self.map_width()-65.0).max(200.0);
-        draw_rectangle(x-4.0,y-20.0,length+12.0,32.0,
-            Color::new(0.009,0.013,0.026,0.70));
-        draw_line(x,y,x+length,y,1.0,
-            Color::new(0.62,0.71,0.83,0.57));
+        let x=22.0;
+        let y=screen_height()-30.0;
+        let length=(self.map_width()-46.0).max(220.0);
+        // Single clean header row above timeline bar (zero overlap!)
+        let cap=Self::clip_text(
+            &format!("{}  |  SPACE PAUSE  Q/E SPEED  ,/. +/-1K YR",self.campaign_id.spec().subtitle),
+            length,13.5);
+        shadow_text(&cap,x,y-28.0,13.5,Color::new(0.74,0.82,0.92,0.84));
+        draw_rectangle(x-4.0,y-19.0,length+8.0,30.0,
+            Color::new(0.009,0.013,0.028,0.82));
+        draw_line(x,y,x+length,y,1.1,
+            Color::new(0.62,0.71,0.83,0.60));
         for i in 0..=5{
             let px=x+i as f32*length/5.0;
             draw_line(px,y-5.0,px,y+5.0,1.0,
-                Color::new(0.65,0.69,0.74,0.50));
-            shadow_text(&format!("{}k",i*20),px-11.0,y-8.0,
-                14.0,BONE);
+                Color::new(0.65,0.69,0.74,0.55));
+            shadow_text(&format!("{}k",i*40),px-11.0,y-8.0,
+                13.0,BONE);
         }
-        let t=(self.model.year/100_000.0).clamp(0.0,1.0) as f32;
+        let t=(self.model.year/200_000.0).clamp(0.0,1.0) as f32;
         let px=x+t*length;
-        draw_circle(px,y,4.7,Color::new(0.98,0.36,0.32,0.96));
-        shadow_text("EPISODES VIII-XXII / DELAYED HISTORY",
-            x,y-30.0,15.0,
-            Color::new(0.68,0.79,0.89,0.72));
+        draw_circle(px,y,5.0,MAGENTA_UI);
+        draw_circle(px,y,2.4,WHITE);
     }
     pub fn draw(&self){
+        self.draw_with_audio(&AudioTelemetry::default());
+    }
+    pub fn draw_with_audio(&self,audio:&AudioTelemetry){
         clear_background(BG);
         self.draw_textures();
         self.draw_galactic_grid();
         self.draw_local_grid();
         self.draw_waypoints();
         self.draw_travel();
-        self.draw_logo();
+        self.draw_logo(audio);
         self.draw_episode_banner();
-        self.draw_sidebar();
+        self.draw_sidebar(audio);
         self.draw_mission_briefing();
         self.timeline();
         if self.show_help {
-            draw_rectangle(42.0,122.0,self.map_width()-84.0,210.0,
-                Color::new(0.006,0.016,0.030,0.94));
-            draw_rectangle_lines(42.0,122.0,self.map_width()-84.0,
-                210.0,1.0,BLUE);
+            let hx=36.0;
+            let hy=146.0;
+            let hw=(self.map_width()-72.0).max(400.0);
+            let hh=318.0;
+            draw_arcade_panel(hx,hy,hw,hh,CYAN,0.96);
             let text=[
-                "THE BLIGHT IS AN INFRARED-DARK STELLAR OCCULTATION.",
-                "RED POINTS TRACK ACTIVE ORION-BOUNDED OCCUPATION AND TENDRILS.",
-                "THE GALACTIC GRID IS CENTERED ON THE CORE / 30 DEG, 15 KLY.",
-                "THE LOCAL FRONTIER STENCIL IS CENTERED ON ORION / 15 DEG, 2 KLY.",
-                "WAYPOINT COORDINATES ARE SCHEMATIC; SOURCE EPISODES ARE CANON.",
-                "CRUISE TIME AND PROPER TIME OBEY SPECIAL RELATIVITY.",
-                "SELECT STAR AND PRESS 1 / 2 TO START A STRATEGIC ENCOUNTER.",
+                ("CONTROLS & GALACTIC STRATEGY REFERENCE",GOLD),
+                ("MAP: WASD/Arrows/Right-Drag Pan | Wheel/Z/X Zoom | F Orion | C Core | G/L Grids | B Blight",BONE),
+                ("FLIGHT: Left-Click Star + ENTER depart at 0.76c | SPACE Pause | Q/E Speed | ,/. +/-1k yr",CYAN),
+                ("INDUSTRY: I Build Ind | K Kugelblitz | U Guf Relay | SH+P Aim / P Fire Guf | Y Halo Strike",GOLD),
+                ("DIPLOMACY / AI: M Convoy | SH+M Trie Broadcast | N Blight AI | SH+N Weena AI | V/J Orders",BONE),
+                ("TACTICAL BATTLES: 1 RKM | 2 Tidal | 4 Guf Def | 5 Escort | 6 Halo Strike | 7 M3 Boxing",CYAN),
+                ("IN COMBAT: SHIFT Magneto-Overdrive Boost | F Hawking EMP Pulse | 4/5/6 Weapons | TAB Return",MAGENTA_UI),
+                ("ARCADE MENUS: F1 Campaign Select (5 Campaigns) | F2 Monster Bestiary (12 Pixel Monsters)",GOLD),
+                ("DARKSYNTH OST: F7 Cycle Synth Track | F8 Mute | [ / ] Volume | F5/F9 Save/Load | ESC Quit",CYAN),
             ];
-            for (i,line) in text.iter().enumerate(){
-                draw_text(line,61.0,154.0+i as f32*24.0,
-                    17.0,if i==1 {GOLD}else{BONE});
+            for (i,(line,col)) in text.iter().enumerate(){
+                let clipped=Self::clip_text(line,hw-28.0,14.5);
+                draw_text(&clipped,hx+14.0,hy+28.0+i as f32*30.0,14.5,*col);
             }
         }
-        shadow_text("100,000-YEAR SCENARIO / 0.10c FRONT",
-            22.0,screen_height()-72.0,15.0,
-            Color::new(0.80,0.75,0.73,0.82));
     }
 }
 #[cfg(test)]
