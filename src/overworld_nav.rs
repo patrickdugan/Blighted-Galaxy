@@ -30,6 +30,7 @@ use std::f64::consts::{PI,TAU};
 pub enum OverworldUiAction {
     OpenCampaigns,
     OpenBestiary,
+    OpenMergerLab,
 }
 
 const TEX_SIZE:u16=1152;
@@ -388,11 +389,15 @@ impl OverworldNav{
     }
     fn campaign_button_rect(&self)->Rect{
         let mw=self.map_width();
-        Rect::new((mw-308.0).max(380.0),14.0,144.0,30.0)
+        Rect::new((mw-426.0).max(346.0),14.0,136.0,28.0)
     }
     fn bestiary_button_rect(&self)->Rect{
         let mw=self.map_width();
-        Rect::new((mw-156.0).max(532.0),14.0,144.0,30.0)
+        Rect::new((mw-284.0).max(488.0),14.0,136.0,28.0)
+    }
+    fn merger_button_rect(&self)->Rect{
+        let mw=self.map_width();
+        Rect::new((mw-142.0).max(630.0),14.0,132.0,28.0)
     }
     fn viewport_center(&self)->Vec2{
         vec2(self.map_width()*0.5,screen_height()*0.5+10.0)
@@ -671,10 +676,13 @@ impl OverworldNav{
             mouse.x<self.map_width() {
             let camp_btn=self.campaign_button_rect();
             let best_btn=self.bestiary_button_rect();
+            let merg_btn=self.merger_button_rect();
             if camp_btn.contains(mouse) {
                 self.pending_ui_action=Some(OverworldUiAction::OpenCampaigns);
             }else if best_btn.contains(mouse) {
                 self.pending_ui_action=Some(OverworldUiAction::OpenBestiary);
+            }else if merg_btn.contains(mouse) {
+                self.pending_ui_action=Some(OverworldUiAction::OpenMergerLab);
             }else if let Some(index)=self.waypoint_at(mouse){
                 self.selected=Some(WAYPOINTS[index].pos);
                 self.selected_name=Some(WAYPOINTS[index].name);
@@ -949,15 +957,17 @@ impl OverworldNav{
         // Top-right clickable arcade buttons on the map canvas
         let camp_btn=self.campaign_button_rect();
         let best_btn=self.bestiary_button_rect();
+        let merg_btn=self.merger_button_rect();
         let mouse=vec2(mouse_position().0,mouse_position().1);
         for (rect,label,col) in [
             (camp_btn,"[F1] CAMPAIGNS (5)",GOLD),
             (best_btn,"[F2] MONSTERS (12)",MAGENTA_UI),
+            (merg_btn,"[F3] MERGERS (6)",CYAN),
         ]{
             let hov=rect.contains(mouse);
             let border=if hov {WHITE} else {col};
             draw_arcade_panel(rect.x,rect.y,rect.w,rect.h,border,if hov {0.96} else {0.86});
-            draw_text(label,rect.x+8.0,rect.y+20.0,14.0,if hov {WHITE} else {col});
+            draw_text(label,rect.x+7.0,rect.y+20.0,13.5,if hov {WHITE} else {col});
         }
     }
     fn panel_line(&self,text:&str,x:f32,y:f32,size:f32,tone:Color){

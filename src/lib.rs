@@ -511,3 +511,8 @@ pub mod synth_audio;
 pub mod pixel_sprites;
 pub mod arcade_fx;
 pub mod campaigns;
+
+// BG-PHY-28: relativistic TOV neutron-star EOS/Love numbers, 3D thermal-degenerate merger & BH TDE hydrodynamics.
+pub mod neutron_star;
+pub mod compact_hydro;
+pub mod compact_render;

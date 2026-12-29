@@ -11,6 +11,8 @@ use blighted_galaxy::campaign_save;
 use blighted_galaxy::campaigns::{
     encounter_cast, CampaignId, EncounterCast,
 };
+use blighted_galaxy::compact_hydro::{CompactMergerSim, CompactScenario, GravitySolver};
+use blighted_galaxy::compact_render::{CompactRenderer, OrbitCamera3D};
 use blighted_galaxy::mission::MissionProfile;
 use blighted_galaxy::morph_boxing::{
     can_enter_contact_boxing, BoxingInput, MorphBoxingArena, MorphDuelist, MorphForm,
@@ -46,6 +48,134 @@ enum Screen {
     Combat,
     CampaignSelect,
     Bestiary,
+    MergerLab,
+}
+
+struct EmbeddedMergerLab {
+    sim: CompactMergerSim,
+    cam: OrbitCamera3D,
+    renderer: CompactRenderer,
+    paused: bool,
+    sim_rate_mult: f64,
+    accum_s: f64,
+    last_mouse: (f32, f32),
+    particles: usize,
+}
+
+impl EmbeddedMergerLab {
+    fn new(scenario: CompactScenario, particles: usize) -> Self {
+        Self {
+            sim: CompactMergerSim::new(scenario, particles),
+            cam: OrbitCamera3D::for_scenario(scenario),
+            renderer: CompactRenderer::new(),
+            paused: false,
+            sim_rate_mult: 1.0,
+            accum_s: 0.0,
+            last_mouse: mouse_position(),
+            particles,
+        }
+    }
+
+    fn load_scenario(&mut self, sc: CompactScenario) {
+        self.sim = CompactMergerSim::new(sc, self.particles);
+        self.cam = OrbitCamera3D::for_scenario(sc);
+        self.accum_s = 0.0;
+        self.paused = false;
+    }
+
+    fn update(&mut self, dt_real: f32) {
+        self.renderer.time_ui_s += dt_real;
+        let picked = if is_key_pressed(KeyCode::Key1) {
+            Some(CompactScenario::BinaryNeutronStarMerger)
+        } else if is_key_pressed(KeyCode::Key2) {
+            Some(CompactScenario::WhiteDwarfSuperShotgun)
+        } else if is_key_pressed(KeyCode::Key3) {
+            Some(CompactScenario::ElectronStarBinaryMerger)
+        } else if is_key_pressed(KeyCode::Key4) {
+            Some(CompactScenario::BlackHoleEatingWhiteDwarf)
+        } else if is_key_pressed(KeyCode::Key5) {
+            Some(CompactScenario::BlackHoleEatingNeutronStar)
+        } else if is_key_pressed(KeyCode::Key6) {
+            Some(CompactScenario::BlackHoleEatingSunStar)
+        } else {
+            None
+        };
+        if let Some(sc) = picked {
+            self.load_scenario(sc);
+        }
+        if is_key_pressed(KeyCode::R) {
+            let sc = self.sim.scenario;
+            self.load_scenario(sc);
+        }
+        if is_key_pressed(KeyCode::Space) {
+            self.paused = !self.paused;
+        }
+        if is_key_pressed(KeyCode::Q) {
+            self.sim_rate_mult = (self.sim_rate_mult * 0.5).max(0.125);
+        }
+        if is_key_pressed(KeyCode::E) {
+            self.sim_rate_mult = (self.sim_rate_mult * 2.0).min(8.0);
+        }
+        if is_key_pressed(KeyCode::V) {
+            self.renderer.palette = self.renderer.palette.next();
+        }
+        if is_key_pressed(KeyCode::G) {
+            self.sim.gravity = match self.sim.gravity {
+                GravitySolver::DirectExact => GravitySolver::BarnesHut { theta: 0.62 },
+                GravitySolver::BarnesHut { .. } => GravitySolver::DirectExact,
+            };
+        }
+        if is_key_pressed(KeyCode::C) {
+            self.cam.auto_orbit = !self.cam.auto_orbit;
+        }
+        if is_key_pressed(KeyCode::H) {
+            self.renderer.show_hud = !self.renderer.show_hud;
+        }
+        if is_key_down(KeyCode::A) || is_key_down(KeyCode::Left) {
+            self.cam.yaw -= 1.3 * dt_real;
+        }
+        if is_key_down(KeyCode::D) || is_key_down(KeyCode::Right) {
+            self.cam.yaw += 1.3 * dt_real;
+        }
+        if is_key_down(KeyCode::W) || is_key_down(KeyCode::Up) {
+            self.cam.pitch = (self.cam.pitch + 1.1 * dt_real).clamp(0.06, 1.54);
+        }
+        if is_key_down(KeyCode::S) || is_key_down(KeyCode::Down) {
+            self.cam.pitch = (self.cam.pitch - 1.1 * dt_real).clamp(0.06, 1.54);
+        }
+        if is_key_down(KeyCode::Z) {
+            self.cam.zoom = (self.cam.zoom / (1.0 + 1.2 * dt_real)).clamp(0.22, 6.0);
+        }
+        if is_key_down(KeyCode::X) {
+            self.cam.zoom = (self.cam.zoom * (1.0 + 1.2 * dt_real)).clamp(0.22, 6.0);
+        }
+        let mpos = mouse_position();
+        if is_mouse_button_down(MouseButton::Left) || is_mouse_button_down(MouseButton::Right) {
+            self.cam.yaw += (mpos.0 - self.last_mouse.0) * 0.008;
+            self.cam.pitch = (self.cam.pitch + (mpos.1 - self.last_mouse.1) * 0.008).clamp(0.06, 1.54);
+        }
+        self.last_mouse = mpos;
+        let (_, wheel_y) = mouse_wheel();
+        if wheel_y.abs() > 0.01 {
+            let factor = if wheel_y > 0.0 { 1.12 } else { 1.0 / 1.12 };
+            self.cam.zoom = (self.cam.zoom * factor).clamp(0.22, 6.0);
+        }
+        if self.cam.auto_orbit {
+            self.cam.yaw += 0.35 * dt_real;
+        }
+        if !self.paused {
+            self.accum_s = (self.accum_s
+                + dt_real as f64 * self.sim.default_sim_rate * self.sim_rate_mult)
+                .min(self.sim.nominal_dt_s * 12.0);
+            let mut sub = 0usize;
+            while self.accum_s >= self.sim.nominal_dt_s * 0.35 && sub < 8 {
+                let dt_step = self.sim.compute_cfl_dt().min(self.accum_s);
+                self.sim.step(Some(dt_step));
+                self.accum_s -= dt_step;
+                sub += 1;
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1789,8 +1919,14 @@ async fn run_game(args: Vec<String>) {
     let demo_halo = args.iter().any(|arg| arg == "--demo-halo-strike");
     let demo_bestiary = args.iter().any(|arg| arg == "--demo-bestiary");
     let demo_campaigns = args.iter().any(|arg| arg == "--demo-campaigns");
+    let demo_merger_slug = args
+        .windows(2)
+        .find(|pair| pair[0] == "--demo-merger")
+        .map(|pair| pair[1].clone());
 
-    let mut screen = if demo_campaigns {
+    let mut screen = if demo_merger_slug.is_some() {
+        Screen::MergerLab
+    } else if demo_campaigns {
         Screen::CampaignSelect
     } else if demo_bestiary {
         Screen::Bestiary
@@ -1799,6 +1935,17 @@ async fn run_game(args: Vec<String>) {
     } else {
         Screen::Galaxy
     };
+
+    let mut merger_lab: Option<EmbeddedMergerLab> = demo_merger_slug.as_deref().map(|slug| {
+        let sc = CompactScenario::from_slug(slug)
+            .unwrap_or(CompactScenario::BinaryNeutronStarMerger);
+        let mut lab = EmbeddedMergerLab::new(sc, 576);
+        // Advance demo snapshot right into dramatic peak merger / tidal disruption!
+        for _ in 0..220 {
+            lab.sim.step(None);
+        }
+        lab
+    });
 
     let init_cast = encounter_cast(overworld.campaign_id, TacticalKind::Intercept, None, None, 0);
     let mut game = Game::new_with_cast(Mode::Intercept, init_cast);
@@ -1886,7 +2033,10 @@ async fn run_game(args: Vec<String>) {
     let mut frame_count = 0usize;
     loop {
         if is_key_pressed(KeyCode::Escape) {
-            if matches!(screen, Screen::CampaignSelect | Screen::Bestiary) {
+            if matches!(
+                screen,
+                Screen::CampaignSelect | Screen::Bestiary | Screen::MergerLab
+            ) {
                 screen = Screen::Galaxy;
                 audio.play_sfx(SfxKind::UiSelect, 0.0);
             } else {
@@ -1927,6 +2077,20 @@ async fn run_game(args: Vec<String>) {
             };
             audio.play_sfx(SfxKind::UiSelect, 0.0);
         }
+        if is_key_pressed(KeyCode::F3) && screen != Screen::Combat {
+            screen = if screen == Screen::MergerLab {
+                Screen::Galaxy
+            } else {
+                if merger_lab.is_none() {
+                    merger_lab = Some(EmbeddedMergerLab::new(
+                        CompactScenario::BinaryNeutronStarMerger,
+                        576,
+                    ));
+                }
+                Screen::MergerLab
+            };
+            audio.play_sfx(SfxKind::UiSelect, 0.0);
+        }
 
         let dt = get_frame_time() as f64;
         ui_time_s += (dt as f32).clamp(0.0, 0.05);
@@ -1943,6 +2107,21 @@ async fn run_game(args: Vec<String>) {
                 0.65,
             ),
             Screen::Bestiary => (SynthTrack::ChamberOfGuf, 0.72),
+            Screen::MergerLab => {
+                let sc = merger_lab
+                    .as_ref()
+                    .map(|m| m.sim.scenario)
+                    .unwrap_or(CompactScenario::BinaryNeutronStarMerger);
+                let tr = match sc {
+                    CompactScenario::BinaryNeutronStarMerger
+                    | CompactScenario::BlackHoleEatingNeutronStar => SynthTrack::BigRipEschaton,
+                    CompactScenario::WhiteDwarfSuperShotgun
+                    | CompactScenario::ElectronStarBinaryMerger => SynthTrack::RunSallyRun,
+                    CompactScenario::BlackHoleEatingWhiteDwarf
+                    | CompactScenario::BlackHoleEatingSunStar => SynthTrack::ChamberOfGuf,
+                };
+                (tr, 0.85)
+            }
             Screen::Combat => (game.cast.track, game.combat_intensity()),
         };
         audio.update_context(desired_track, desired_intensity, dt);
@@ -2052,6 +2231,15 @@ async fn run_game(args: Vec<String>) {
                         match action {
                             OverworldUiAction::OpenCampaigns => screen = Screen::CampaignSelect,
                             OverworldUiAction::OpenBestiary => screen = Screen::Bestiary,
+                            OverworldUiAction::OpenMergerLab => {
+                                if merger_lab.is_none() {
+                                    merger_lab = Some(EmbeddedMergerLab::new(
+                                        CompactScenario::BinaryNeutronStarMerger,
+                                        576,
+                                    ));
+                                }
+                                screen = Screen::MergerLab;
+                            }
                         }
                     }
                 }
@@ -2132,6 +2320,25 @@ async fn run_game(args: Vec<String>) {
                     screen = Screen::Combat;
                     audio.play_sfx(SfxKind::BossRoar, 0.0);
                 }
+            }
+
+            Screen::MergerLab => {
+                if is_key_pressed(KeyCode::Tab) {
+                    screen = Screen::Galaxy;
+                    audio.play_sfx(SfxKind::UiSelect, 0.0);
+                }
+                let lab = merger_lab.get_or_insert_with(|| {
+                    EmbeddedMergerLab::new(CompactScenario::BinaryNeutronStarMerger, 576)
+                });
+                lab.update((dt as f32).clamp(0.001, 0.05));
+                lab.renderer.draw(
+                    &lab.sim,
+                    &lab.cam,
+                    &telemetry,
+                    lab.paused,
+                    lab.sim_rate_mult,
+                    true,
+                );
             }
 
             Screen::Combat => {

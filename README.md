@@ -28,6 +28,29 @@ cargo run --release -- --export-ost ./ost_wavs
 
 See the full design and provenance report in [Arcade Pixel Physics, Darksynth OST, Monsters & Campaigns](workpapers/strategy/ARCADE_SYNTH_MONSTERS_CAMPAIGNS.md).
 
+## BG-PHY-28: Procedural Neutron-Star & Electron-Star Collisions and Black Holes Eating Stars
+
+A new 3D thermal-degenerate SPH hydrodynamics & relativistic astrophysics laboratory animates **colliding neutron stars**, **colliding electron-degenerate white dwarfs**, and **spinning Kerr black holes devouring stars** — available both standalone (`compact_merger_lab`) and directly inside `blighted-galaxy` via **`F3`** / **`[F3] MERGERS (6)`**:
+
+- **6 Procedural SI Scenarios (`1`–`6` or `--scenario <slug>`):**
+  1. `bns-merger` — *Binary Neutron Star Collision* (`1.40 + 1.35 M_sun` SLy4 TOV stars, 2.5PN GW inspiral, kHz LIGO chirp `h_+(t)` at 40 Mpc, shock-heated kilonova tails)
+  2. `wd-shotgun` — *Electron-Star Super Shotgun* (`0.95 + 0.85 M_sun` C/O white dwarfs, Chandrasekhar Fermi EOS, Type Ia thermonuclear detonation)
+  3. `wd-spiral` — *Electron-Star Binary Merger* (`0.85 + 0.52 M_sun` Roche-lobe overflow & hot accretion belt)
+  4. `bh-eats-wd` — *Kerr Black Hole Eating Electron Star* (`1,000 M_sun`, `a* = 0.85` Kerr IMBH shredding a `0.65 M_sun` white dwarf into a precessing, self-intersecting accretion disc with polar jets)
+  5. `bh-eats-ns` — *Kerr Black Hole Eating Neutron Star* (`4.2 M_sun`, `a* = 0.95` Foucart prograde-ISCO tidal rip, active horizon feeding & GRB polar jet)
+  6. `bh-eats-star` — *Supermassive Black Hole Eating Sun Star* (`10^5 M_sun`, `a* = 0.75` SMBH spaghettifying a `1.0 M_sun` Lane–Emden star into a super-Eddington accretion vortex)
+- **Controls:** `1`–`6` switch scenario, `Space` pause, `Q`/`E` sim speed, `WASD`/arrows/mouse-drag 3D orbit camera, `Z`/`X`/wheel zoom, `C` auto-orbit, `V` cycle visualization palette (*Thermal Blackbody*, *Log Density*, *Doppler Velocity*, *Star Mixing*), `G` toggle exact M4 O(N²) vs 3D Barnes–Hut octree self-gravity, `H` clean cinematic HUD toggle, `F7`/`F8` darksynth soundtrack, `R` reset, `Tab` return to galaxy (when embedded in `blighted-galaxy`).
+
+~~~sh
+cargo run --release --bin compact_merger_lab
+cargo run --release --bin compact_merger_lab -- --scenario bh-eats-wd --particles 768
+cargo run --release --bin compact_merger_lab -- --scenario bns-merger --render-anim ./frames --frames 24 --steps-per-frame 24 --no-audio
+cargo run --release --bin compact_merger_bench -- --csv data/bg-phy28/compact-mergers.csv --tov-csv data/bg-phy28/tov-sly4.csv
+cargo run --release --bin blighted-galaxy -- --demo-merger bh-eats-star
+~~~
+
+See [BG-PHY-28 physics workpaper](workpapers/physics/COMPACT_MERGERS_AND_TDE.md) for TOV/Hinderer Love-number validation, Monaghan–Balsara shock heating, Kerr–Paczyński–Wiita TDE dynamics, and committed CSV benchmarks.
+
 ## Strategic campaign (BG-STR-06) & M3 Contact Boxing
 
 The galactic map and SI physics encounters now share a deterministic strategic campaign with **Episodes XVII–XXII** progression, a **causal Patricia Trie world simulation**, **Great Aunt Weena's autonomous industrial/Guf planner**, **Convoy Escort** & **0.76c Halo Strike** tactical encounters, **Save Schema v3** (with clean v2 migration), and **M3 Transhuman Close-Contact Boxing & Morphogenesis**.

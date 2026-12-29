@@ -28,6 +28,8 @@ The historical game-design and setting documents remain in [design/](design/) an
 
 - [BG-PHY-14: Growing neighbor counts, implicit h–rho roots and independent shell orientations](physics/NEIGHBOR_GROWTH_HROOT.md), with root closure mathematics, the eta(N) consistency law, multi-layout numerical experiment and strict undamped stability gates.
 
+- [BG-PHY-28: Compact-Star Collisions (Neutron & Electron Stars) and Kerr Black-Hole TDEs](physics/COMPACT_MERGERS_AND_TDE.md), adding relativistic TOV neutron-star structure & Hinderer tidal Love numbers (`SLy4` / `OV39`), 3D thermal-degenerate SPH mergers with Monaghan–Balsara shock capture, C/O Type Ia ignition, 2.5PN GW chirp extraction, spin-calibrated Kerr–Paczyński–Wiita black-hole feeding & jets, and volumetric procedural animation (`compact_merger_lab`, `compact_merger_bench`, and `blighted-galaxy` `F3`).
+
 - [Arcade Pixel Physics, Darksynth OST, Monster Pixel Art & Multi-Campaign Expansion](strategy/ARCADE_SYNTH_MONSTERS_CAMPAIGNS.md), documenting the 5 canon-adapted campaigns (*Wicker Dynasty*, *Harrowing of Amicus*, *Perseus Gotterdammerung*, *White Dwarf Super Shotgun*, *Big Rippers*), procedural Carpenter Brut–inspired darksynth soundtrack & WAV exporter, 12 animated pixel-art monsters + 5 M3 morph forms, and 2D arcade pixel-physics FX.
 
 See the consolidated [GDD](../design/GDD.md). New interpretations should cite source manuscripts or a specific physical approximation. Preserve the two originals without silent revision.
