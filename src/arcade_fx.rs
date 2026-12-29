@@ -281,19 +281,32 @@ impl ArcadeFx {
         }
 
         let dt64 = dt as f64;
-        for p in &mut self.particles {
-            p.age += dt;
-            if p.gravity_scale > 0.0 {
-                if let Some((center, gm)) = gravity_center {
-                    let delta = center - p.pos;
-                    let r2 = delta.len_sq().max(1.0e14);
-                    let acc = delta * (gm * p.gravity_scale / (r2 * r2.sqrt()));
-                    p.vel += acc * dt64;
+        let p_len = self.particles.len();
+        let workers = if p_len >= 512 {
+            crate::threaded_fx::default_worker_threads().min(p_len / 128).max(1)
+        } else {
+            1
+        };
+        crate::worker_pool::global_pool().par_chunks_mut(
+            workers,
+            &mut self.particles,
+            1,
+            |_, _, chunk| {
+                for p in chunk.iter_mut() {
+                    p.age += dt;
+                    if p.gravity_scale > 0.0 {
+                        if let Some((center, gm)) = gravity_center {
+                            let delta = center - p.pos;
+                            let r2 = delta.len_sq().max(1.0e14);
+                            let acc = delta * (gm * p.gravity_scale / (r2 * r2.sqrt()));
+                            p.vel += acc * dt64;
+                        }
+                    }
+                    p.vel = p.vel * p.drag;
+                    p.pos += p.vel * dt64;
                 }
-            }
-            p.vel = p.vel * p.drag;
-            p.pos += p.vel * dt64;
-        }
+            },
+        );
         self.particles.retain(|p| p.age < p.max_age);
 
         for r in &mut self.rings {

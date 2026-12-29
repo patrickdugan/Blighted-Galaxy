@@ -516,3 +516,8 @@ pub mod campaigns;
 pub mod neutron_star;
 pub mod compact_hydro;
 pub mod compact_render;
+
+// BG-PHY-29: persistent worker pool, 2D wave-front PDE, retarded spacetime ripples, dynamic lighting & lit particle engine.
+pub mod worker_pool;
+pub mod wave_field;
+pub mod threaded_fx;

@@ -144,6 +144,12 @@ async fn main() {
                 // Subtle cinematic camera orbit across animation sequence
                 cam.yaw += 0.08;
                 renderer.time_ui_s += 0.16;
+                // Advance threaded lighting, wave fronts, and spacetime ripples cleanly over 4 sub-frames!
+                for _ in 0..4 {
+                    renderer.sync_and_step_fx(&sim, &cam, 0.032);
+                }
+            } else {
+                renderer.sync_and_step_fx(&sim, &cam, 0.032);
             }
             audio.update_context(track_for_scenario(sim.scenario), 0.88, 0.032);
             let tel = audio.telemetry();
@@ -181,12 +187,14 @@ async fn main() {
         if let Some(sc) = picked {
             sim = CompactMergerSim::new(sc, opts.particles);
             cam = OrbitCamera3D::for_scenario(sc);
+            renderer.reset_fx();
             accum_s = 0.0;
             paused = false;
         }
         if is_key_pressed(KeyCode::R) {
             let sc = sim.scenario;
             sim = CompactMergerSim::new(sc, opts.particles);
+            renderer.reset_fx();
             accum_s = 0.0;
         }
         if is_key_pressed(KeyCode::Space) {
@@ -200,6 +208,16 @@ async fn main() {
         }
         if is_key_pressed(KeyCode::V) {
             renderer.palette = renderer.palette.next();
+        }
+        if is_key_pressed(KeyCode::L) {
+            renderer.fx.core.lighting_mode = renderer.fx.core.lighting_mode.next();
+        }
+        if is_key_pressed(KeyCode::O) {
+            renderer.fx.core.show_spacetime_grid = !renderer.fx.core.show_spacetime_grid;
+            renderer.show_ripples = renderer.fx.core.show_spacetime_grid;
+        }
+        if is_key_pressed(KeyCode::P) {
+            renderer.trigger_test_wave_pulse(&sim);
         }
         if is_key_pressed(KeyCode::G) {
             sim.gravity = match sim.gravity {
@@ -276,6 +294,7 @@ async fn main() {
         }
 
         audio.update_context(track_for_scenario(sim.scenario), 0.85, dt_real as f64);
+        renderer.sync_and_step_fx(&sim, &cam, dt_real);
         let tel = audio.telemetry();
         renderer.draw(&sim, &cam, &tel, paused, sim_rate_mult, false);
         next_frame().await;

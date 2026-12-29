@@ -8,11 +8,13 @@
 //! a unified Electron-Star + Neutron-Star + Black-Hole mass-radius diagram.
 
 use crate::arcade_fx::{draw_arcade_panel, draw_synth_hud_bar};
-use crate::compact_hydro::{CompactEos, CompactMergerSim, CompactScenario, GravitySolver, HydroParticle};
+use crate::compact_hydro::{CompactEos, CompactMergerSim, CompactScenario, HydroParticle};
 use crate::neutron_star::{tov_mass_radius_sequence, NeutronStarEos};
 use crate::physics::{C_SI, G_SI, SOLAR_MASS_KG};
 use crate::sph3::V3;
 use crate::synth_audio::AudioTelemetry;
+use crate::threaded_fx::{PointLight, ThreadedFxRenderer};
+use crate::wave_field::GravityWell;
 use crate::white_dwarf::{solve_hydrostatic, DegenerateElectrons};
 use macroquad::miniquad::{BlendFactor, BlendState, BlendValue, Equation};
 use macroquad::models::{draw_mesh, Mesh, Vertex};
@@ -193,15 +195,20 @@ impl CompactMrCurves {
     }
 }
 
-/// GPU textures & state for volumetric SPH procedural animation rendering.
+/// GPU textures & state for volumetric SPH procedural animation rendering +
+/// multi-threaded dynamic lighting, wave-front PDE, and spacetime ripples.
 pub struct CompactRenderer {
     pub glow_tex: Texture2D,
     pub additive_mat: Option<Material>,
     pub mr_curves: CompactMrCurves,
+    pub fx: ThreadedFxRenderer,
     pub palette: RenderPalette,
     pub show_hud: bool,
     pub show_ripples: bool,
     pub time_ui_s: f32,
+    prev_burn_frac: f64,
+    prev_accreted: usize,
+    wave_emit_accum: f32,
 }
 
 impl CompactRenderer {
@@ -226,15 +233,314 @@ impl CompactRenderer {
         )
         .ok();
         let mr_curves = CompactMrCurves::compute();
+        let fx = ThreadedFxRenderer::new(208, 118);
         Self {
             glow_tex,
             additive_mat,
             mr_curves,
+            fx,
             palette: RenderPalette::ThermalBlackbody,
             show_hud: true,
             show_ripples: true,
             time_ui_s: 0.0,
+            prev_burn_frac: 0.0,
+            prev_accreted: 0,
+            wave_emit_accum: 0.0,
         }
+    }
+
+    pub fn reset_fx(&mut self) {
+        self.fx.core.clear_all();
+        self.prev_burn_frac = 0.0;
+        self.prev_accreted = 0;
+        self.wave_emit_accum = 0.0;
+    }
+
+    /// Manually inject a relativistic shock-wave ring & lit spark burst (key `P`).
+    pub fn trigger_test_wave_pulse(&mut self, sim: &CompactMergerSim) {
+        let (cx, cy) = if self.show_hud { (0.455, 0.525) } else { (0.50, 0.50) };
+        let col = if sim.black_hole.is_some() {
+            [0.32, 0.88, 1.0]
+        } else {
+            [1.0, 0.36, 0.86]
+        };
+        self.fx.core.waves.inject_ring_wave(cx, cy, 8.0, 2.4, 2.8, col);
+        self.fx.core.spawn_lit_burst(cx, cy, 0.0, 0.0, 140, 0.12, 0.38, col, 4.2, 1.6, 0.45, 0.8);
+    }
+
+    /// Synchronize multi-threaded dynamic point lights, Kerr/star gravity wells, retarded
+    /// quadrupolar GW spacetime ripples, shock wave fronts, and lit plasma sparks from `sim`.
+    pub fn sync_and_step_fx(
+        &mut self,
+        sim: &CompactMergerSim,
+        cam: &OrbitCamera3D,
+        dt_real: f32,
+    ) {
+        let sw = screen_width().max(1.0);
+        let sh = screen_height().max(1.0);
+        let origin = if self.show_hud {
+            vec2(sw * 0.455, sh * 0.525)
+        } else {
+            vec2(sw * 0.50, sh * 0.50)
+        };
+        let half_h = (sh * 0.44).max(160.0);
+
+        let center_m = sim
+            .black_hole
+            .map(|b| b.pos_m)
+            .unwrap_or_else(|| {
+                let mut m = 0.0;
+                let mut c = V3::default();
+                for p in &sim.particles {
+                    if p.alive {
+                        m += p.mass_kg;
+                        c += p.pos_m * p.mass_kg;
+                    }
+                }
+                if m > 0.0 { c / m } else { V3::default() }
+            });
+
+        self.fx.core.clear_frame_sources();
+        let proj_norm = |wpos: V3| -> (f32, f32) {
+            let (px, _, _) = cam.project(wpos, center_m, sim.view_radius_m, origin, half_h);
+            (px.x / sw, px.y / sh)
+        };
+
+        // 1. Gravity wells & core lights from Black Hole OR Binary Star COMs
+        if let Some(bh) = sim.black_hole {
+            let (bnx, bny) = proj_norm(bh.pos_m);
+            let feed = (bh.eddington_ratio.ln_1p() as f32 * 0.25).clamp(0.0, 1.4);
+            self.fx.core.add_gravity_well(GravityWell {
+                nx: bnx,
+                ny: bny,
+                strength: 0.055,
+                spin: bh.spin as f32,
+                core_r: 0.045,
+            });
+            // Blazing golden-amber Kerr photon ring light (balanced to preserve accretion filament color)
+            self.fx.core.add_light(PointLight {
+                nx: bnx,
+                ny: bny,
+                radius: 0.24,
+                intensity: 0.65 + 0.35 * feed,
+                color: [1.0, 0.68, 0.28],
+            });
+            // Twin polar jet lights when actively feeding
+            if bh.accreted_count > 0 || bh.eddington_ratio > 0.02 {
+                let jet_len = sim.view_radius_m * 0.42;
+                for sign in [-1.0_f64, 1.0_f64] {
+                    let (jnx, jny) = proj_norm(bh.pos_m + V3::new(0.0, 0.0, sign * jet_len));
+                    self.fx.core.add_light(PointLight {
+                        nx: jnx,
+                        ny: jny,
+                        radius: 0.18,
+                        intensity: 0.45 + 0.28 * feed,
+                        color: [0.32, 0.84, 1.0],
+                    });
+                }
+            }
+            // Inject horizon accretion shock wave & glowing embers on new mass capture!
+            if bh.accreted_count > self.prev_accreted {
+                let delta = (bh.accreted_count - self.prev_accreted).min(12) as f32;
+                self.fx.core.waves.inject_ring_wave(
+                    bnx,
+                    bny,
+                    6.5,
+                    2.0,
+                    (1.1 + 0.22 * delta).min(2.6),
+                    [1.0, 0.52, 0.22],
+                );
+                self.fx.core.spawn_orbital_sparks(
+                    bnx,
+                    bny,
+                    0.075,
+                    0.20,
+                    0.18,
+                    (delta as usize * 8).min(56),
+                    [0.45, 0.88, 1.0],
+                );
+            }
+            self.prev_accreted = bh.accreted_count;
+
+            // Maintain swirling lit accretion corona sparks strictly OUTSIDE the event horizon shadow!
+            if self.fx.core.particles.len() < 360 {
+                let col = match sim.scenario {
+                    CompactScenario::BlackHoleEatingNeutronStar => [0.78, 0.35, 1.0],
+                    CompactScenario::BlackHoleEatingWhiteDwarf => [0.42, 0.84, 1.0],
+                    _ => [1.0, 0.64, 0.22],
+                };
+                self.fx.core.spawn_orbital_sparks(bnx, bny, 0.078, 0.25, 0.15, 14, col);
+            }
+        } else {
+            // Binary compact star gravity wells (both stars dimple & swirl spacetime!)
+            let mut m = [0.0_f64; 2];
+            let mut c = [V3::default(); 2];
+            for p in &sim.particles {
+                if p.alive {
+                    let s = (p.star_id as usize).min(1);
+                    m[s] += p.mass_kg;
+                    c[s] += p.pos_m * p.mass_kg;
+                }
+            }
+            for s in 0..2 {
+                if m[s] > 0.0 {
+                    let (snx, sny) = proj_norm(c[s] / m[s]);
+                    self.fx.core.add_gravity_well(GravityWell {
+                        nx: snx,
+                        ny: sny,
+                        strength: 0.026,
+                        spin: if s == 0 { 0.45 } else { 0.35 },
+                        core_r: 0.042,
+                    });
+                    let col = match sim.eos {
+                        CompactEos::NeutronNuclear { .. } => {
+                            if s == 0 { [0.35, 0.82, 1.0] } else { [1.0, 0.36, 0.78] }
+                        }
+                        _ => {
+                            if s == 0 { [0.42, 0.84, 1.0] } else { [1.0, 0.76, 0.36] }
+                        }
+                    };
+                    self.fx.core.add_light(PointLight {
+                        nx: snx,
+                        ny: sny,
+                        radius: 0.22,
+                        intensity: 0.68,
+                        color: col,
+                    });
+                }
+            }
+        }
+
+        // 2. Sample up to 6 well-separated hot / burning SPH fluid hotspots as dynamic PointLights
+        //    (spatial spacing prevents stacked lights from washing out merged plasma cores to white!)
+        let mut hot_indices: Vec<(usize, f64)> = Vec::new();
+        let stride = (sim.particles.len() / 64).max(1);
+        for (i, p) in sim.particles.iter().enumerate().step_by(stride) {
+            if p.alive {
+                let score = p.temp_k * (1.0 + 6.0 * p.burn_frac);
+                hot_indices.push((i, score));
+            }
+        }
+        hot_indices.sort_by(|a, b| b.1.total_cmp(&a.1));
+        let mut added_hot = 0usize;
+        for &(idx, _) in &hot_indices {
+            if added_hot >= 6 {
+                break;
+            }
+            let p = &sim.particles[idx];
+            let (lnx, lny) = proj_norm(p.pos_m);
+            let too_close = self.fx.core.lights.iter().any(|l| {
+                let dx = l.nx - lnx;
+                let dy = l.ny - lny;
+                dx * dx + dy * dy < 0.055 * 0.055
+            });
+            if too_close {
+                continue;
+            }
+            let col = if p.burn_frac > 0.05 {
+                [0.72, 0.96, 1.0]
+            } else {
+                match sim.eos {
+                    CompactEos::NeutronNuclear { .. } => [0.95, 0.42, 0.82],
+                    CompactEos::ElectronDegenerate { .. } => [0.45, 0.82, 1.0],
+                    CompactEos::PolytropeThermal { .. } => [1.0, 0.68, 0.24],
+                }
+            };
+            self.fx.core.add_light(PointLight {
+                nx: lnx,
+                ny: lny,
+                radius: 0.14,
+                intensity: 0.26 + 0.30 * (p.burn_frac as f32),
+                color: col,
+            });
+            added_hot += 1;
+        }
+
+        // 3. Push live retarded quadrupolar Gravitational-Wave state into SpacetimeRippleField!
+        let (src_nx, src_ny) = proj_norm(center_m);
+        let peak_h = sim.diag.gw_peak_strain.max(1e-30);
+        let hp_norm = (sim.diag.gw_h_plus / peak_h) as f32;
+        let hx_norm = (sim.diag.gw_h_cross / peak_h) as f32;
+        // Map physical GW frequency (0.05 Hz WD to 2000 Hz NS) cleanly to visible ripple frequency
+        let vis_omega = if sim.black_hole.is_some() {
+            6.5 + (sim.diag.max_speed_over_c as f32 * 8.0)
+        } else {
+            (4.5 + (sim.diag.gw_freq_hz.ln_1p() as f32) * 1.45).clamp(4.5, 18.0)
+        };
+        let drive_amp = if sim.black_hole.is_some() { 0.72 } else { 1.15 };
+        self.fx.core.spacetime.push_gw_state(
+            dt_real,
+            src_nx,
+            src_ny,
+            hp_norm * drive_amp,
+            hx_norm * drive_amp,
+            vis_omega,
+        );
+
+        // 4. Trigger physical 2D wave-equation shock fronts on Type Ia C/O ignition & hot merger shocks!
+        let burn_delta = (sim.diag.mean_burn_frac - self.prev_burn_frac).max(0.0);
+        if burn_delta > 0.015 {
+            self.fx.core.waves.inject_ring_wave(
+                src_nx,
+                src_ny,
+                6.0,
+                2.6,
+                (1.6 + burn_delta as f32 * 14.0).min(3.5),
+                [0.68, 0.96, 1.0],
+            );
+            self.fx.core.spawn_lit_burst(
+                src_nx,
+                src_ny,
+                0.0,
+                0.0,
+                110,
+                0.10,
+                0.42,
+                [0.82, 0.96, 1.0],
+                4.2,
+                1.8,
+                0.42,
+                0.45,
+            );
+        }
+        self.prev_burn_frac = sim.diag.mean_burn_frac;
+
+        self.wave_emit_accum += dt_real;
+        if self.wave_emit_accum >= 0.22 {
+            self.wave_emit_accum = 0.0;
+            let shock_hot = match sim.eos {
+                CompactEos::NeutronNuclear { .. } => sim.diag.peak_temp_k > 4.0e9,
+                CompactEos::ElectronDegenerate { .. } => sim.diag.peak_temp_k > 4.0e8,
+                CompactEos::PolytropeThermal { .. } => sim.diag.peak_temp_k > 9.0e6,
+            };
+            if shock_hot {
+                let wcol = match sim.eos {
+                    CompactEos::NeutronNuclear { .. } => [1.0, 0.34, 0.78],
+                    CompactEos::ElectronDegenerate { .. } => [0.32, 0.86, 1.0],
+                    CompactEos::PolytropeThermal { .. } => [1.0, 0.66, 0.22],
+                };
+                self.fx.core.waves.inject_ring_wave(src_nx, src_ny, 6.0, 2.2, 1.45, wcol);
+                if self.fx.core.particles.len() < 900 {
+                    self.fx.core.spawn_lit_burst(
+                        src_nx,
+                        src_ny,
+                        0.0,
+                        0.0,
+                        36,
+                        0.07,
+                        0.28,
+                        wcol,
+                        3.4,
+                        1.7,
+                        0.38,
+                        0.85,
+                    );
+                }
+            }
+        }
+
+        // 5. Run all 4 parallel CPU passes & stream shaded texture to GPU!
+        self.fx.update_and_upload(dt_real, sw, sh);
     }
 
     pub fn draw(
@@ -274,7 +580,8 @@ impl CompactRenderer {
                 if m > 0.0 { c / m } else { V3::default() }
             });
 
-        // 2. Orbital reference grid & GW quadrupole spacetime ripples (behind fluid)
+        // 2. Multi-threaded Warped Spacetime Geodesic Lattice + Volumetric Lighting + Specular Wave Fronts!
+        self.fx.draw_backdrop_field(sw, sh);
         if self.show_ripples {
             if sim.black_hole.is_some() {
                 draw_tidal_reference_rings(sim, cam, center_m, origin, half_h);
@@ -332,6 +639,16 @@ impl CompactRenderer {
         if split_idx < projected.len() {
             self.draw_sph_batch(sim, &projected[split_idx..], log_rho_max);
         }
+
+        // 6.5 Dynamically lit multi-threaded sparks & wave-advected embers (masked outside BH horizon shadow!)
+        let bh_mask = sim.black_hole.map(|bh| {
+            let (bh_px, _, px_per_m) =
+                cam.project(bh.pos_m, center_m, sim.view_radius_m, origin, half_h);
+            let rs_px = (bh.schwarzschild_radius_m() as f32 * px_per_m).max(11.0);
+            let shadow_r = (rs_px * 1.35).clamp(15.0, 56.0);
+            (bh_px, shadow_r * 1.02)
+        });
+        self.fx.draw_lit_particles_masked(sw, sh, bh_mask);
 
         // 7. Scientific telemetry HUD, GW chirp / TDE feeding curve, and unified M-R diagram
         if self.show_hud {
@@ -583,29 +900,31 @@ impl CompactRenderer {
             Color::new(0.95, 0.84, 0.56, 0.95),
         );
         let ctrl_line = if in_game_embed {
-            "1-6 SCENARIO | SPACE PAUSE | Q/E RATE | WASD/DRAG 3D CAM | V PALETTE | G GRAVITY | C ORBIT | H HUD | TAB GALAXY"
+            "1-6 SCENARIO | SPACE PAUSE | Q/E RATE | WASD 3D CAM | V PALETTE | L LIGHT | O SPACETIME | P PULSE | H HUD | TAB GALAXY"
         } else {
-            "1-6 SCENARIO | SPACE PAUSE | Q/E RATE | WASD/DRAG 3D CAM | Z/X ZOOM | V PALETTE | G GRAVITY | C ORBIT | H HUD | R RESET"
+            "1-6 SCENARIO | SPACE PAUSE | Q/E RATE | WASD 3D CAM | V PALETTE | L LIGHT | O SPACETIME | P PULSE | G GRAV | H HUD | R RESET"
         };
-        draw_text(&clip_str(ctrl_line, left_w - 22.0, 12.2), 22.0, 71.0, 12.2, LIGHTGRAY);
+        draw_text(&clip_str(ctrl_line, left_w - 22.0, 12.0), 22.0, 71.0, 12.0, LIGHTGRAY);
+        let st = self.fx.core.stats;
         draw_text(
             &clip_str(
                 &format!(
-                    "STATUS: {}  |  RATE {:.2}x  |  PALETTE: {}  |  GRAVITY: {}",
+                    "{} {:.2}x | {} | LIGHT:{} | THREADS:{} ({:.1}ms, {}L/{}P)",
                     if paused { "PAUSED" } else { "LIVE" },
                     sim_rate_mult,
                     self.palette.label(),
-                    match sim.gravity {
-                        GravitySolver::DirectExact => "EXACT M4 O(N^2)",
-                        GravitySolver::BarnesHut { .. } => "BARNES-HUT OCTREE",
-                    }
+                    self.fx.core.lighting_mode.label(),
+                    st.worker_threads,
+                    st.total_ms,
+                    st.active_lights,
+                    st.active_particles,
                 ),
                 left_w - 22.0,
-                12.5,
+                12.4,
             ),
             22.0,
             88.0,
-            12.5,
+            12.4,
             if paused { GOLD } else { Color::new(0.45, 0.95, 0.72, 0.95) },
         );
 

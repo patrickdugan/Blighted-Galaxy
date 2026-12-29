@@ -28,6 +28,8 @@ use blighted_galaxy::strategy::{Faction, TacticalKind, TacticalOutcome};
 use blighted_galaxy::synth_audio::{
     export_ost_dir, AudioTelemetry, LiveAudioHandle, SfxKind, SynthTrack,
 };
+use blighted_galaxy::threaded_fx::{PointLight, ThreadedFxRenderer};
+use blighted_galaxy::wave_field::GravityWell;
 use blighted_galaxy::V2;
 use macroquad::prelude::*;
 use std::path::PathBuf;
@@ -79,6 +81,7 @@ impl EmbeddedMergerLab {
     fn load_scenario(&mut self, sc: CompactScenario) {
         self.sim = CompactMergerSim::new(sc, self.particles);
         self.cam = OrbitCamera3D::for_scenario(sc);
+        self.renderer.reset_fx();
         self.accum_s = 0.0;
         self.paused = false;
     }
@@ -118,6 +121,16 @@ impl EmbeddedMergerLab {
         }
         if is_key_pressed(KeyCode::V) {
             self.renderer.palette = self.renderer.palette.next();
+        }
+        if is_key_pressed(KeyCode::L) {
+            self.renderer.fx.core.lighting_mode = self.renderer.fx.core.lighting_mode.next();
+        }
+        if is_key_pressed(KeyCode::O) {
+            self.renderer.fx.core.show_spacetime_grid = !self.renderer.fx.core.show_spacetime_grid;
+            self.renderer.show_ripples = self.renderer.fx.core.show_spacetime_grid;
+        }
+        if is_key_pressed(KeyCode::P) {
+            self.renderer.trigger_test_wave_pulse(&self.sim);
         }
         if is_key_pressed(KeyCode::G) {
             self.sim.gravity = match self.sim.gravity {
@@ -175,6 +188,7 @@ impl EmbeddedMergerLab {
                 sub += 1;
             }
         }
+        self.renderer.sync_and_step_fx(&self.sim, &self.cam, dt_real);
     }
 }
 
@@ -1567,7 +1581,231 @@ impl Game {
         draw_text(&clip_str(footer, sw - 28.0, 13.0), 14.0, sh - 7.0, 13.0, Color::new(0.62, 0.70, 0.82, 0.92));
     }
 
-    fn draw(&self, atlas: &SpriteAtlas, audio: &AudioTelemetry) {
+    /// Synchronize multi-threaded dynamic point lights, physical 2D shock wave fronts,
+    /// spacetime ripples, and dynamically lit plasma sparks for all combat modes.
+    fn sync_combat_fx(&self, combat_fx: &mut ThreadedFxRenderer, dt_s: f32) {
+        let sw = screen_width().max(1.0);
+        let sh = screen_height().max(1.0);
+        let shake = self.fx.shake_offset();
+        let to_norm = |world: V2| -> (f32, f32) {
+            let p = self.camera.screen_of(world, sw as f64, sh as f64);
+            (((p.x as f32 + shake.x) / sw), ((p.y as f32 + shake.y) / sh))
+        };
+
+        combat_fx.core.clear_frame_sources();
+
+        // Inject fresh physical 2D PDE wave-front rings for every newly triggered combat ShockRing!
+        for r in &self.fx.rings {
+            if r.age <= dt_s * 1.45 {
+                let (nx, ny) = to_norm(r.pos);
+                let amp = (r.end_px / 95.0).clamp(1.1, 3.2);
+                let rgb = [r.color.r, r.color.g, r.color.b];
+                combat_fx.core.waves.inject_ring_wave(nx, ny, 5.5, 2.2, amp, rgb);
+                combat_fx.core.spawn_lit_burst(
+                    nx,
+                    ny,
+                    0.0,
+                    0.0,
+                    28,
+                    0.06,
+                    0.28,
+                    rgb,
+                    3.2,
+                    1.2,
+                    0.42,
+                    0.55,
+                );
+            }
+        }
+
+        match self.mode {
+            Mode::Intercept => {
+                // Player thruster / Magneto-Overdrive dynamic light
+                if self.intercept.player.alive() {
+                    let (pnx, pny) = to_norm(self.intercept.player.pos_m);
+                    combat_fx.core.add_light(PointLight {
+                        nx: pnx,
+                        ny: pny,
+                        radius: if self.boosting { 0.25 } else { 0.17 },
+                        intensity: if self.boosting { 1.45 } else { 0.85 },
+                        color: if self.boosting { [1.0, 0.28, 0.86] } else { [0.28, 0.84, 1.0] },
+                    });
+                }
+                // Boss monster glow & kugelblitz spacetime curvature well!
+                if self.intercept.opponent.alive() {
+                    let (bnx, bny) = to_norm(self.intercept.opponent.pos_m);
+                    let bt = self.cast.boss_tint;
+                    combat_fx.core.add_light(PointLight {
+                        nx: bnx,
+                        ny: bny,
+                        radius: 0.26,
+                        intensity: 1.25 + self.boss_flash_s * 3.0,
+                        color: [bt[0].max(0.35), bt[1].max(0.25), bt[2].max(0.45)],
+                    });
+                    combat_fx.core.add_gravity_well(GravityWell {
+                        nx: bnx,
+                        ny: bny,
+                        strength: 0.032,
+                        spin: 0.65,
+                        core_r: 0.048,
+                    });
+                    let ph = self.fx.time_s * 5.2;
+                    combat_fx.core.spacetime.push_gw_state(
+                        dt_s,
+                        bnx,
+                        bny,
+                        ph.cos() * 0.62,
+                        ph.sin() * 0.62,
+                        5.2,
+                    );
+                    if combat_fx.core.waves.sim_time_s < 0.04 {
+                        combat_fx.core.waves.inject_ring_wave(
+                            bnx,
+                            bny,
+                            8.0,
+                            2.4,
+                            2.4,
+                            [bt[0].max(0.45), bt[1].max(0.30), bt[2].max(0.60)],
+                        );
+                    }
+                    if combat_fx.core.particles.len() < 260 {
+                        combat_fx.core.spawn_orbital_sparks(
+                            bnx,
+                            bny,
+                            0.045,
+                            0.18,
+                            0.11,
+                            6,
+                            [bt[0].max(0.4), bt[1].max(0.3), bt[2].max(0.5)],
+                        );
+                    }
+                }
+                // Escort & live RKM / Siege projectile point lights!
+                for esc in &self.intercept.escorts {
+                    if esc.craft.alive() {
+                        let (enx, eny) = to_norm(esc.craft.pos_m);
+                        combat_fx.core.add_light(PointLight {
+                            nx: enx,
+                            ny: eny,
+                            radius: 0.12,
+                            intensity: 0.45,
+                            color: [1.0, 0.36, 0.22],
+                        });
+                    }
+                }
+                for round in self.intercept.rounds.iter().take(24) {
+                    let (rnx, rny) = to_norm(round.pos_m);
+                    let col = if round.is_player { [0.42, 0.92, 1.0] } else { [1.0, 0.34, 0.48] };
+                    combat_fx.core.add_light(PointLight {
+                        nx: rnx,
+                        ny: rny,
+                        radius: 0.11,
+                        intensity: 0.62,
+                        color: col,
+                    });
+                    // Relativistic projectile Cherenkov / shock wake in the 2D wave PDE!
+                    combat_fx.core.waves.inject_shock(rnx, rny, 1.8, 0.35, col);
+                }
+            }
+            Mode::Tidal => {
+                let (bnx, bny) = to_norm(self.tidal.black_hole.pos_m);
+                let (wnx, wny) = to_norm(self.tidal.white_dwarf.pos_m);
+                // Deep Kerr black hole curvature well + white dwarf companion well
+                combat_fx.core.add_gravity_well(GravityWell {
+                    nx: bnx,
+                    ny: bny,
+                    strength: 0.062,
+                    spin: 0.88,
+                    core_r: 0.048,
+                });
+                combat_fx.core.add_gravity_well(GravityWell {
+                    nx: wnx,
+                    ny: wny,
+                    strength: 0.022,
+                    spin: 0.15,
+                    core_r: 0.036,
+                });
+                combat_fx.core.add_light(PointLight {
+                    nx: bnx,
+                    ny: bny,
+                    radius: 0.28,
+                    intensity: 0.88,
+                    color: [1.0, 0.62, 0.24],
+                });
+                combat_fx.core.add_light(PointLight {
+                    nx: wnx,
+                    ny: wny,
+                    radius: 0.22,
+                    intensity: 0.78,
+                    color: [0.55, 0.88, 1.0],
+                });
+                let ang = (self.tidal.white_dwarf.pos_m.y - self.tidal.black_hole.pos_m.y)
+                    .atan2(self.tidal.white_dwarf.pos_m.x - self.tidal.black_hole.pos_m.x)
+                    as f32;
+                combat_fx.core.spacetime.push_gw_state(
+                    dt_s,
+                    bnx,
+                    bny,
+                    (2.0 * ang).cos() * 0.92,
+                    (2.0 * ang).sin() * 0.92,
+                    7.5,
+                );
+                if combat_fx.core.waves.sim_time_s < 0.04 {
+                    combat_fx.core.waves.inject_ring_wave(bnx, bny, 9.0, 2.5, 2.2, [1.0, 0.58, 0.22]);
+                    combat_fx.core.waves.inject_ring_wave(wnx, wny, 6.0, 2.0, 1.6, [0.45, 0.88, 1.0]);
+                }
+                if combat_fx.core.particles.len() < 320 {
+                    combat_fx.core.spawn_orbital_sparks(bnx, bny, 0.075, 0.24, 0.14, 10, [1.0, 0.68, 0.26]);
+                }
+            }
+            Mode::Boxing => {
+                let cx = sw * 0.5;
+                let cy = sh * 0.52;
+                let scale = (sw.min(sh) * 0.34) / ARENA_HALF_EXTENT_M as f32;
+                let box_norm = |w: V2| -> (f32, f32) {
+                    ((cx + w.x as f32 * scale) / sw, (cy - w.y as f32 * scale) / sh)
+                };
+                let (pnx, pny) = box_norm(self.boxing.player.pos);
+                let (onx, ony) = box_norm(self.boxing.opponent.pos);
+                combat_fx.core.add_light(PointLight {
+                    nx: pnx,
+                    ny: pny,
+                    radius: 0.22,
+                    intensity: 1.05,
+                    color: [0.28, 0.88, 1.0],
+                });
+                combat_fx.core.add_light(PointLight {
+                    nx: onx,
+                    ny: ony,
+                    radius: 0.22,
+                    intensity: 1.05,
+                    color: [1.0, 0.34, 0.42],
+                });
+                let mid_x = 0.5 * (pnx + onx);
+                let mid_y = 0.5 * (pny + ony);
+                let ph = self.fx.time_s * 6.5;
+                combat_fx.core.spacetime.push_gw_state(
+                    dt_s,
+                    mid_x,
+                    mid_y,
+                    ph.cos() * 0.55,
+                    ph.sin() * 0.55,
+                    6.5,
+                );
+                if combat_fx.core.waves.sim_time_s < 0.04 {
+                    combat_fx.core.waves.inject_ring_wave(pnx, pny, 6.0, 2.2, 2.2, [0.28, 0.90, 1.0]);
+                    combat_fx.core.waves.inject_ring_wave(onx, ony, 6.0, 2.2, 2.2, [1.0, 0.32, 0.52]);
+                    combat_fx.core.spawn_lit_burst(mid_x, mid_y, 0.0, 0.0, 90, 0.06, 0.26, [0.65, 0.92, 1.0], 3.4, 1.4, 0.45, 0.0);
+                }
+            }
+        }
+
+        combat_fx.update_and_upload(dt_s, sw, sh);
+    }
+
+    fn draw(&self, atlas: &SpriteAtlas, audio: &AudioTelemetry, combat_fx: &ThreadedFxRenderer) {
+        let sw = screen_width();
+        let sh = screen_height();
         let cam_px = vec2(
             (self.camera.center_m.x / self.camera.metres_per_pixel.0) as f32 * 0.15,
             (self.camera.center_m.y / self.camera.metres_per_pixel.0) as f32 * 0.15,
@@ -1583,13 +1821,17 @@ impl Game {
         let boss_tint = Color::new(self.cast.boss_tint[0], self.cast.boss_tint[1], self.cast.boss_tint[2], 1.0);
         draw_darksynth_backdrop(cam_px, vel_c, audio, self.fx.time_s, boss_tint);
 
+        // Multi-threaded Warped Spacetime Lattice + Dynamic Volumetric Lighting + Specular Wave Fronts!
+        combat_fx.draw_backdrop_field(sw, sh);
+
         match self.mode {
             Mode::Intercept => self.paint_intercept(atlas, audio),
             Mode::Tidal => self.paint_tidal(audio),
             Mode::Boxing => self.paint_boxing(atlas, audio),
         }
-        // Pixel particles, shockwaves, floating combat numbers & flash vignette over entities
-        self.fx.draw(&self.camera, screen_width(), screen_height());
+        // Dynamically lit threaded embers + crisp pixel particles, shockwaves & HUD
+        combat_fx.draw_lit_particles(sw, sh);
+        self.fx.draw(&self.camera, sw, sh);
         self.draw_combat_hud(atlas, audio);
     }
 }
@@ -1940,12 +2182,16 @@ async fn run_game(args: Vec<String>) {
         let sc = CompactScenario::from_slug(slug)
             .unwrap_or(CompactScenario::BinaryNeutronStarMerger);
         let mut lab = EmbeddedMergerLab::new(sc, 576);
-        // Advance demo snapshot right into dramatic peak merger / tidal disruption!
-        for _ in 0..220 {
+        // Advance demo snapshot right into dramatic peak merger / tidal disruption + lit wave fronts!
+        for i in 0..240 {
             lab.sim.step(None);
+            if i % 30 == 0 {
+                lab.renderer.sync_and_step_fx(&lab.sim, &lab.cam, 0.032);
+            }
         }
         lab
     });
+    let mut combat_fx = ThreadedFxRenderer::new(192, 108);
 
     let init_cast = encounter_cast(overworld.campaign_id, TacticalKind::Intercept, None, None, 0);
     let mut game = Game::new_with_cast(Mode::Intercept, init_cast);
@@ -2361,10 +2607,20 @@ async fn run_game(args: Vec<String>) {
                     audio.play_sfx(SfxKind::UiSelect, 0.0);
                     screen = Screen::Galaxy;
                 } else {
+                    if is_key_pressed(KeyCode::L) {
+                        combat_fx.core.lighting_mode = combat_fx.core.lighting_mode.next();
+                    }
+                    if is_key_pressed(KeyCode::O) {
+                        combat_fx.core.show_spacetime_grid = !combat_fx.core.show_spacetime_grid;
+                    }
+                    if is_key_pressed(KeyCode::P) {
+                        combat_fx.core.waves.inject_ring_wave(0.5, 0.5, 7.0, 2.2, 2.6, [0.35, 0.92, 1.0]);
+                    }
                     game.input(&audio, overworld.campaign_id, overworld.campaign.active_chapter);
                     game.advance(dt, &audio);
+                    game.sync_combat_fx(&mut combat_fx, (dt as f32).clamp(0.001, 0.05));
                 }
-                game.draw(&atlas, &telemetry);
+                game.draw(&atlas, &telemetry, &combat_fx);
             }
         }
 

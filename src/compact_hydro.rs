@@ -587,6 +587,8 @@ pub struct CompactMergerSim {
     /// Enables 2.5PN Peters-Mathews inspiral damping on binary COM separation prior to contact.
     pub gw_reaction_enabled: bool,
     pub gw_contact_radius_m: f64,
+    /// Worker threads used for parallel SPH density/Balsara/Barnes-Hut passes.
+    pub worker_threads: usize,
     /// Metadata for mass-radius diagram markers.
     pub body_markers: Vec<(&'static str, f64, f64, bool)>, // (label, M_sun, R_m, is_ns)
     /// Phase tracker for instantaneous GW frequency extraction.
@@ -943,6 +945,7 @@ fn relax_isolated_star(
             1.2,
             2.4,
             0.0,
+            crate::threaded_fx::default_worker_threads(),
         );
         let damp = 0.65;
         for (i, p) in particles.iter_mut().enumerate() {
@@ -964,6 +967,8 @@ fn relax_isolated_star(
 }
 
 /// Core O(N) SPH density/grad-h/pressure/Balsara-viscosity + self-gravity + BH potential pass.
+/// Parallelizes adaptive density, Balsara divergence/curl, and Barnes-Hut octree traversal
+/// across `worker_threads` with deterministic reduction order.
 #[allow(clippy::too_many_arguments)]
 fn compute_forces_and_thermo(
     particles: &mut [HydroParticle],
@@ -976,6 +981,7 @@ fn compute_forces_and_thermo(
     visc_alpha: f64,
     visc_beta: f64,
     cooling_time_s: f64,
+    worker_threads: usize,
 ) -> f64 {
     let n = particles.len();
     if n == 0 {
@@ -1008,286 +1014,306 @@ fn compute_forces_and_thermo(
         grid.entry(k).or_default().push(i);
     }
 
-    // Pre-gather local neighbor lists once per force evaluation.
+    let workers = worker_threads.max(1);
+    let pool = crate::worker_pool::global_pool();
+
+    // Pre-gather local neighbor lists in parallel on the persistent worker pool.
     let mut neighbors: Vec<Vec<usize>> = vec![Vec::new(); n];
-    for i in 0..n {
-        if !particles[i].alive {
-            continue;
-        }
-        let (cx, cy, cz) = keys[i];
-        let list = &mut neighbors[i];
-        for dz in -1..=1 {
-            for dy in -1..=1 {
-                for dx in -1..=1 {
-                    if let Some(bucket) = grid.get(&(
-                        cx.saturating_add(dx),
-                        cy.saturating_add(dy),
-                        cz.saturating_add(dz),
-                    )) {
-                        list.extend_from_slice(bucket);
+    let grid_ref = &grid;
+    let keys_ref = &keys;
+    let alive_flags: Vec<bool> = particles.iter().map(|p| p.alive).collect();
+    let alive_ref = &alive_flags;
+    let nbr_workers = if n >= 256 { workers } else { 1 };
+    pool.par_chunks_mut(nbr_workers, &mut neighbors, 1, |_, start_i, chunk| {
+        for (offset, list) in chunk.iter_mut().enumerate() {
+            let i = start_i + offset;
+            if !alive_ref[i] {
+                continue;
+            }
+            let (cx, cy, cz) = keys_ref[i];
+            for dz in -1..=1 {
+                for dy in -1..=1 {
+                    for dx in -1..=1 {
+                        if let Some(bucket) = grid_ref.get(&(
+                            cx.saturating_add(dx),
+                            cy.saturating_add(dy),
+                            cz.saturating_add(dz),
+                        )) {
+                            list.extend_from_slice(bucket);
+                        }
                     }
                 }
             }
         }
-    }
+    });
 
-    // 2. Coupled adaptive h_i / rho_i / Omega_i fixed-point update (4 fast passes).
-    for _iter in 0..4 {
-        for i in 0..n {
-            if !particles[i].alive {
-                continue;
-            }
-            let pos_i = particles[i].pos_m;
-            let h = particles[i].h_m.clamp(min_h_m, max_h_m);
-            let mut rho = 0.0;
-            let mut drho_dh = 0.0;
-            let inv_pi_h3 = 1.0 / (PI * h * h * h);
-            for &j in &neighbors[i] {
-                let r = (pos_i - particles[j].pos_m).len();
-                let q = r / h;
-                if q < 2.0 {
-                    let (f, dfdq) = if q < 1.0 {
-                        (1.0 - 1.5 * q * q + 0.75 * q * q * q, -3.0 * q + 2.25 * q * q)
-                    } else {
-                        let t = 2.0 - q;
-                        (0.25 * t * t * t, -0.75 * t * t)
-                    };
-                    let m_j = particles[j].mass_kg;
-                    rho += m_j * inv_pi_h3 * f;
-                    drho_dh += m_j * (-inv_pi_h3 / h) * (3.0 * f + q * dfdq);
-                }
-            }
-            let rho = rho.max(1e-18);
-            let target_h = (eta * (particles[i].mass_kg / rho).cbrt()).clamp(min_h_m, max_h_m);
-            let new_h = 0.55 * target_h + 0.45 * h;
-            let capped = (new_h <= min_h_m * 1.0001) || (new_h >= max_h_m * 0.9999);
-            let omega = if capped {
-                1.0
-            } else {
-                (1.0 + (h / (3.0 * rho)) * drho_dh).clamp(0.4, 2.5)
-            };
-            particles[i].rho_kg_m3 = rho;
-            particles[i].h_m = new_h;
-            particles[i].omega = omega;
-        }
-    }
+    // 2 & 3. Fused parallel pass: 4 coupled adaptive h_i / rho_i / Omega_i fixed-point iterations
+    //        + EOS thermodynamics + Balsara div(v) / |curl(v)| shear switch!
+    let pos_mass: Vec<(V3, f64)> = particles.iter().map(|p| (p.pos_m, p.mass_kg)).collect();
+    let vel_snap: Vec<V3> = particles.iter().map(|p| p.vel_m_s).collect();
+    let nbrs_ref = &neighbors;
+    let pm_ref = &pos_mass;
+    let vs_ref = &vel_snap;
+    let sph_workers = if n >= 256 { workers } else { 1 };
 
-    // 3. Evaluate EOS thermodynamics & velocity divergence / curl for Balsara shear switch.
-    for i in 0..n {
-        if !particles[i].alive {
-            continue;
-        }
-        let (p_tot, p_th, cs, temp) = eos.thermo_state(particles[i].rho_kg_m3, particles[i].u_th_j_kg);
-        particles[i].pressure_pa = p_tot;
-        particles[i].p_thermal_pa = p_th;
-        particles[i].sound_speed_m_s = cs;
-        particles[i].temp_k = temp;
-        particles[i].acc_m_s2 = V3::default();
-        particles[i].du_dt = 0.0;
-    }
-
-    for i in 0..n {
-        if !particles[i].alive {
-            continue;
-        }
-        let pi = particles[i];
-        let mut div_v = 0.0;
-        let mut curl_vec = V3::default();
-        for &j in &neighbors[i] {
-            if j == i {
-                continue;
-            }
-            let dr = pi.pos_m - particles[j].pos_m;
-            let r = dr.len();
-            if r > 1e-12 && r < 2.0 * pi.h_m {
-                let dw = sph3::spline_radial_derivative_3d(r, pi.h_m);
-                let grad_w = dr * (dw / r);
-                let dv = particles[j].vel_m_s - pi.vel_m_s;
-                let m_j = particles[j].mass_kg;
-                div_v += m_j * dv.dot(grad_w);
-                curl_vec += cross3(dv, grad_w) * m_j;
-            }
-        }
-        let inv_rho = 1.0 / pi.rho_kg_m3.max(1e-18);
-        particles[i].div_v = div_v * inv_rho;
-        particles[i].curl_v = curl_vec.len() * inv_rho;
-    }
-
-    // 4. Pairwise SPH pressure + Monaghan-Balsara artificial viscosity + shock heating.
-    // Iterate each unordered pair (i < j) via neighbor list for exact Newton 3rd-law symmetry!
-    for i in 0..n {
-        if !particles[i].alive {
-            continue;
-        }
-        let pi = particles[i];
-        let f_bal_i = pi.div_v.abs()
-            / (pi.div_v.abs() + pi.curl_v + 1e-4 * pi.sound_speed_m_s / pi.h_m.max(1.0) + 1e-30);
-        let p_term_i = pi.pressure_pa / (pi.omega * pi.rho_kg_m3 * pi.rho_kg_m3);
-        let p_th_term_i = pi.p_thermal_pa / (pi.omega * pi.rho_kg_m3 * pi.rho_kg_m3);
-
-        for &j in &neighbors[i] {
-            if j <= i || !particles[j].alive {
-                continue;
-            }
-            let pj = particles[j];
-            let r_ij = pi.pos_m - pj.pos_m;
-            let r = r_ij.len();
-            if r <= 1e-12 {
-                continue;
-            }
-            let max_support = 2.0 * pi.h_m.max(pj.h_m);
-            if r >= max_support {
-                continue;
-            }
-
-            let dw_i = if r < 2.0 * pi.h_m {
-                sph3::spline_radial_derivative_3d(r, pi.h_m)
-            } else {
-                0.0
-            };
-            let dw_j = if r < 2.0 * pj.h_m {
-                sph3::spline_radial_derivative_3d(r, pj.h_m)
-            } else {
-                0.0
-            };
-            let dw_avg = 0.5 * (dw_i + dw_j);
-            let r_hat = r_ij / r;
-
-            let p_term_j = pj.pressure_pa / (pj.omega * pj.rho_kg_m3 * pj.rho_kg_m3);
-            let p_th_term_j = pj.p_thermal_pa / (pj.omega * pj.rho_kg_m3 * pj.rho_kg_m3);
-
-            // Monaghan (1997) + Balsara (1995) artificial viscosity (approaching pairs only)
-            let v_ij = pi.vel_m_s - pj.vel_m_s;
-            let v_dot_r = v_ij.dot(r_ij);
-            let pi_visc = if v_dot_r < 0.0 {
-                let h_bar = 0.5 * (pi.h_m + pj.h_m);
-                let c_bar = 0.5 * (pi.sound_speed_m_s + pj.sound_speed_m_s);
-                let rho_bar = 0.5 * (pi.rho_kg_m3 + pj.rho_kg_m3).max(1e-18);
-                let mu = h_bar * v_dot_r / (r * r + 0.01 * h_bar * h_bar);
-                let f_bal_j = pj.div_v.abs()
-                    / (pj.div_v.abs()
-                        + pj.curl_v
-                        + 1e-4 * pj.sound_speed_m_s / pj.h_m.max(1.0)
-                        + 1e-30);
-                let f_bal = 0.5 * (f_bal_i + f_bal_j);
-                ((-visc_alpha * c_bar * mu + visc_beta * mu * mu) / rho_bar) * f_bal
-            } else {
-                0.0
-            };
-
-            // Symmetric pressure + viscosity acceleration factor:
-            // a_i -= m_j * (p_term_i * dw_i + p_term_j * dw_j + pi_visc * dw_avg) * r_hat
-            let force_scalar = p_term_i * dw_i + p_term_j * dw_j + pi_visc * dw_avg;
-            let f_vec = r_hat * (-force_scalar);
-            particles[i].acc_m_s2 += f_vec * pj.mass_kg;
-            particles[j].acc_m_s2 -= f_vec * pi.mass_kg;
-
-            // Thermal energy rate du_th/dt:
-            // Reversible thermal PdV work + irreversible shock viscosity heating (>= 0!).
-            let v_dot_rhat = v_ij.dot(r_hat);
-            let du_i = pj.mass_kg * (p_th_term_i * dw_i + 0.5 * pi_visc * dw_avg) * v_dot_rhat;
-            let du_j = pi.mass_kg * (p_th_term_j * dw_j + 0.5 * pi_visc * dw_avg) * v_dot_rhat;
-            particles[i].du_dt += du_i;
-            particles[j].du_dt += du_j;
-        }
-    }
-
-    // Optional gentle radiative cooling for luminous TDE accretion discs (down to baseline floor)
-    if cooling_time_s > 0.0 {
-        let u_floor = match eos {
-            CompactEos::ElectronDegenerate { .. } => 1.0e10,
-            CompactEos::NeutronNuclear { .. } => 1.0e11,
-            CompactEos::PolytropeThermal { .. } => 1.0e9,
-        };
-        for p in particles.iter_mut() {
-            if p.alive && p.u_th_j_kg > u_floor {
-                p.du_dt -= (p.u_th_j_kg - u_floor) / cooling_time_s;
-            }
-        }
-    }
-
-    // 5. Self-gravity: Exact pair-symmetric M4 OR O(N log N) Barnes-Hut 3D Octree.
-    let mut grav_potential_j = 0.0;
-    match gravity {
-        GravitySolver::DirectExact => {
-            for i in 0..n {
-                if !particles[i].alive {
-                    continue;
-                }
-                let pos_i = particles[i].pos_m;
-                let m_i = particles[i].mass_kg;
-                let h_i = particles[i].h_m;
-                for j in (i + 1)..n {
-                    if !particles[j].alive {
-                        continue;
-                    }
-                    let d = particles[j].pos_m - pos_i;
-                    let r = d.len();
-                    if r <= 1e-12 {
-                        continue;
-                    }
-                    let h_eff = 0.5 * (h_i + particles[j].h_m);
-                    let dphi_dr = sph_gravity_kernel::radial_derivative(r, h_eff);
-                    let g_dir = d * (G_SI * dphi_dr / r);
-                    particles[i].acc_m_s2 += g_dir * particles[j].mass_kg;
-                    particles[j].acc_m_s2 -= g_dir * m_i;
-                    grav_potential_j +=
-                        G_SI * m_i * particles[j].mass_kg * sph_gravity_kernel::potential(r, h_eff);
-                }
-            }
-        }
-        GravitySolver::BarnesHut { theta } => {
-            let tree = BarnesHutTree::build(particles);
-            let mut phi_sum = 0.0;
-            for i in 0..n {
-                if !particles[i].alive {
-                    continue;
-                }
-                let (acc_g, phi_i) =
-                    tree.accel_and_phi(i, particles[i].pos_m, particles[i].h_m, theta);
-                particles[i].acc_m_s2 += acc_g;
-                phi_sum += 0.5 * particles[i].mass_kg * phi_i;
-            }
-            grav_potential_j += phi_sum;
-        }
-    }
-
-    // 6. Central Kerr Black Hole: spin-calibrated Paczynski-Wiita potential +
-    //    Lense-Thirring frame-dragging gravitomagnetic acceleration!
-    if let Some(bh) = black_hole.as_mut() {
-        bh.acc_m_s2 = V3::default();
-        let r_pw = bh.effective_pw_radius_m();
-        // Kerr angular momentum vector J = a* G M^2 / c along +Z
-        let j_mag = bh.spin * G_SI * bh.mass_kg * bh.mass_kg / C_SI;
-        let j_vec = V3::new(0.0, 0.0, j_mag);
-        let c2 = C_SI * C_SI;
-
-        for p in particles.iter_mut() {
+    pool.par_chunks_mut(sph_workers, particles, 1, |_, start_i, chunk| {
+        for (offset, p) in chunk.iter_mut().enumerate() {
             if !p.alive {
                 continue;
             }
-            let r_vec = p.pos_m - bh.pos_m;
-            let r = r_vec.len();
-            if r <= 1e-6 {
-                continue;
+            let i = start_i + offset;
+            let pos_i = p.pos_m;
+            let nbr_list = &nbrs_ref[i];
+
+            // 4 fixed-point h_i/rho_i/Omega_i iterations (independent across particles i)
+            let mut h = p.h_m.clamp(min_h_m, max_h_m);
+            let mut rho = p.rho_kg_m3.max(1e-18);
+            let mut omega = 1.0;
+            for _iter in 0..4 {
+                let mut r_acc = 0.0;
+                let mut drho_dh = 0.0;
+                let inv_pi_h3 = 1.0 / (PI * h * h * h);
+                for &j in nbr_list {
+                    let (pos_j, m_j) = pm_ref[j];
+                    let r = (pos_i - pos_j).len();
+                    let q = r / h;
+                    if q < 2.0 {
+                        let (f, dfdq) = if q < 1.0 {
+                            (1.0 - 1.5 * q * q + 0.75 * q * q * q, -3.0 * q + 2.25 * q * q)
+                        } else {
+                            let t = 2.0 - q;
+                            (0.25 * t * t * t, -0.75 * t * t)
+                        };
+                        r_acc += m_j * inv_pi_h3 * f;
+                        drho_dh += m_j * (-inv_pi_h3 / h) * (3.0 * f + q * dfdq);
+                    }
+                }
+                rho = r_acc.max(1e-18);
+                let target_h = (eta * (p.mass_kg / rho).cbrt()).clamp(min_h_m, max_h_m);
+                let new_h = 0.55 * target_h + 0.45 * h;
+                let capped = (new_h <= min_h_m * 1.0001) || (new_h >= max_h_m * 0.9999);
+                omega = if capped {
+                    1.0
+                } else {
+                    (1.0 + (h / (3.0 * rho)) * drho_dh).clamp(0.4, 2.5)
+                };
+                h = new_h;
             }
-            let r_hat = r_vec / r;
-            // Spin-calibrated Paczynski-Wiita Phi_PW = -G M / (r - r_pw): reproduces exact
-            // Kerr prograde ISCO (3 r_pw) and relativistic apsidal precession driving TDE circularization!
-            let r_minus = (r - r_pw).max(0.25 * r_pw);
-            let a_pw_mag = G_SI * bh.mass_kg / (r_minus * r_minus);
-            let a_pw = r_hat * (-a_pw_mag);
+            p.rho_kg_m3 = rho;
+            p.h_m = h;
+            p.omega = omega;
 
-            // Lense-Thirring gravitomagnetic frame dragging:
-            // a_LT = (2 G / (c^2 r^3)) * [ v_rel x (3 (J . r_hat) r_hat - J) ]
-            let v_rel = p.vel_m_s - bh.vel_m_s;
-            let b_lt = r_hat * (3.0 * j_vec.dot(r_hat)) - j_vec;
-            let a_lt = cross3(v_rel, b_lt) * (2.0 * G_SI / (c2 * r.powi(3).max((1.4 * r_pw).powi(3))));
+            // EOS thermodynamics
+            let (p_tot, p_th, cs, temp) = eos.thermo_state(rho, p.u_th_j_kg);
+            p.pressure_pa = p_tot;
+            p.p_thermal_pa = p_th;
+            p.sound_speed_m_s = cs;
+            p.temp_k = temp;
+            p.acc_m_s2 = V3::default();
+            p.du_dt = 0.0;
 
-            let a_total = a_pw + a_lt;
-            p.acc_m_s2 += a_total;
-            bh.acc_m_s2 -= a_pw * (p.mass_kg / bh.mass_kg);
-            grav_potential_j -= G_SI * bh.mass_kg * p.mass_kg / r_minus;
+            // Balsara velocity divergence & curl
+            let mut div_v = 0.0;
+            let mut curl_vec = V3::default();
+            let two_h = 2.0 * h;
+            for &j in nbr_list {
+                if j == i {
+                    continue;
+                }
+                let (pos_j, m_j) = pm_ref[j];
+                let dr = pos_i - pos_j;
+                let r = dr.len();
+                if r > 1e-12 && r < two_h {
+                    let dw = sph3::spline_radial_derivative_3d(r, h);
+                    let grad_w = dr * (dw / r);
+                    let dv = vs_ref[j] - p.vel_m_s;
+                    div_v += m_j * dv.dot(grad_w);
+                    curl_vec += cross3(dv, grad_w) * m_j;
+                }
+            }
+            let inv_rho = 1.0 / rho;
+            p.div_v = div_v * inv_rho;
+            p.curl_v = curl_vec.len() * inv_rho;
+        }
+    });
+
+    // 4, 5 & 6. Fused parallel force pass:
+    //   - Symmetric SPH pressure + Monaghan-Balsara artificial viscosity + shock heating
+    //   - Optional radiative cooling
+    //   - Self-gravity (DirectExact OR O(N log N) Barnes-Hut 3D Octree)
+    //   - Central Kerr Black Hole Paczynski-Wiita + Lense-Thirring frame dragging
+    // All reductions (`grav_potential_j`, `bh.acc_m_s2`) execute in deterministic particle order 0..n!
+    let snap: Vec<HydroParticle> = particles.to_vec();
+    let snap_ref = &snap;
+    let bh_tree_opt = match gravity {
+        GravitySolver::BarnesHut { .. } => Some(BarnesHutTree::build(snap_ref)),
+        GravitySolver::DirectExact => None,
+    };
+    let tree_opt_ref = bh_tree_opt.as_ref();
+    let bh_copy = *black_hole;
+    let u_floor = match eos {
+        CompactEos::ElectronDegenerate { .. } => 1.0e10,
+        CompactEos::NeutronNuclear { .. } => 1.0e11,
+        CompactEos::PolytropeThermal { .. } => 1.0e9,
+    };
+    let c2 = C_SI * C_SI;
+
+    let chunk_outputs: Vec<Vec<(f64, V3)>> =
+        pool.par_chunks_mut(sph_workers, particles, 1, |_, start_i, chunk| {
+            let mut local_out = Vec::with_capacity(chunk.len());
+            for (offset, p) in chunk.iter_mut().enumerate() {
+                if !p.alive {
+                    local_out.push((0.0, V3::default()));
+                    continue;
+                }
+                let i = start_i + offset;
+                let pi = snap_ref[i];
+                let f_bal_i = pi.div_v.abs()
+                    / (pi.div_v.abs()
+                        + pi.curl_v
+                        + 1e-4 * pi.sound_speed_m_s / pi.h_m.max(1.0)
+                        + 1e-30);
+                let p_term_i = pi.pressure_pa / (pi.omega * pi.rho_kg_m3 * pi.rho_kg_m3);
+                let p_th_term_i = pi.p_thermal_pa / (pi.omega * pi.rho_kg_m3 * pi.rho_kg_m3);
+
+                let mut acc_i = V3::default();
+                let mut du_i = 0.0;
+                let mut phi_i = 0.0;
+
+                // 4. Symmetric SPH pressure + Monaghan-Balsara viscosity + shock heating
+                for &j in &nbrs_ref[i] {
+                    if j == i || !snap_ref[j].alive {
+                        continue;
+                    }
+                    let pj = snap_ref[j];
+                    let r_ij = pi.pos_m - pj.pos_m;
+                    let r = r_ij.len();
+                    if r <= 1e-12 {
+                        continue;
+                    }
+                    let max_support = 2.0 * pi.h_m.max(pj.h_m);
+                    if r >= max_support {
+                        continue;
+                    }
+
+                    let dw_i = if r < 2.0 * pi.h_m {
+                        sph3::spline_radial_derivative_3d(r, pi.h_m)
+                    } else {
+                        0.0
+                    };
+                    let dw_j = if r < 2.0 * pj.h_m {
+                        sph3::spline_radial_derivative_3d(r, pj.h_m)
+                    } else {
+                        0.0
+                    };
+                    let dw_avg = 0.5 * (dw_i + dw_j);
+                    let r_hat = r_ij / r;
+
+                    let p_term_j = pj.pressure_pa / (pj.omega * pj.rho_kg_m3 * pj.rho_kg_m3);
+
+                    let v_ij = pi.vel_m_s - pj.vel_m_s;
+                    let v_dot_r = v_ij.dot(r_ij);
+                    let pi_visc = if v_dot_r < 0.0 {
+                        let h_bar = 0.5 * (pi.h_m + pj.h_m);
+                        let c_bar = 0.5 * (pi.sound_speed_m_s + pj.sound_speed_m_s);
+                        let rho_bar = 0.5 * (pi.rho_kg_m3 + pj.rho_kg_m3).max(1e-18);
+                        let mu = h_bar * v_dot_r / (r * r + 0.01 * h_bar * h_bar);
+                        let f_bal_j = pj.div_v.abs()
+                            / (pj.div_v.abs()
+                                + pj.curl_v
+                                + 1e-4 * pj.sound_speed_m_s / pj.h_m.max(1.0)
+                                + 1e-30);
+                        let f_bal = 0.5 * (f_bal_i + f_bal_j);
+                        ((-visc_alpha * c_bar * mu + visc_beta * mu * mu) / rho_bar) * f_bal
+                    } else {
+                        0.0
+                    };
+
+                    let force_scalar = p_term_i * dw_i + p_term_j * dw_j + pi_visc * dw_avg;
+                    acc_i += r_hat * (-force_scalar * pj.mass_kg);
+
+                    let v_dot_rhat = v_ij.dot(r_hat);
+                    du_i += pj.mass_kg * (p_th_term_i * dw_i + 0.5 * pi_visc * dw_avg) * v_dot_rhat;
+                }
+
+                // Radiative cooling
+                if cooling_time_s > 0.0 && pi.u_th_j_kg > u_floor {
+                    du_i -= (pi.u_th_j_kg - u_floor) / cooling_time_s;
+                }
+
+                // 5. Self-gravity: DirectExact OR Barnes-Hut 3D Octree
+                match gravity {
+                    GravitySolver::DirectExact => {
+                        for (j, pj) in snap_ref.iter().enumerate() {
+                            if j == i || !pj.alive {
+                                continue;
+                            }
+                            let d = pj.pos_m - pi.pos_m;
+                            let r = d.len();
+                            if r <= 1e-12 {
+                                continue;
+                            }
+                            let h_eff = 0.5 * (pi.h_m + pj.h_m);
+                            let dphi_dr = sph_gravity_kernel::radial_derivative(r, h_eff);
+                            acc_i += d * (G_SI * pj.mass_kg * dphi_dr / r);
+                            phi_i += 0.5
+                                * G_SI
+                                * pi.mass_kg
+                                * pj.mass_kg
+                                * sph_gravity_kernel::potential(r, h_eff);
+                        }
+                    }
+                    GravitySolver::BarnesHut { theta } => {
+                        if let Some(tree) = tree_opt_ref {
+                            let (acc_g, phi_g) = tree.accel_and_phi(i, pi.pos_m, pi.h_m, theta);
+                            acc_i += acc_g;
+                            phi_i += 0.5 * pi.mass_kg * phi_g;
+                        }
+                    }
+                }
+
+                // 6. Central Kerr Black Hole Paczynski-Wiita + Lense-Thirring frame dragging
+                let mut bh_recoil_i = V3::default();
+                if let Some(bh) = bh_copy {
+                    let r_pw = bh.effective_pw_radius_m();
+                    let j_mag = bh.spin * G_SI * bh.mass_kg * bh.mass_kg / C_SI;
+                    let j_vec = V3::new(0.0, 0.0, j_mag);
+                    let r_vec = pi.pos_m - bh.pos_m;
+                    let r = r_vec.len();
+                    if r > 1e-6 {
+                        let r_hat = r_vec / r;
+                        let r_minus = (r - r_pw).max(0.25 * r_pw);
+                        let a_pw_mag = G_SI * bh.mass_kg / (r_minus * r_minus);
+                        let a_pw = r_hat * (-a_pw_mag);
+
+                        let v_rel = pi.vel_m_s - bh.vel_m_s;
+                        let b_lt = r_hat * (3.0 * j_vec.dot(r_hat)) - j_vec;
+                        let a_lt = cross3(v_rel, b_lt)
+                            * (2.0 * G_SI / (c2 * r.powi(3).max((1.4 * r_pw).powi(3))));
+
+                        acc_i += a_pw + a_lt;
+                        bh_recoil_i = a_pw * (-pi.mass_kg / bh.mass_kg);
+                        phi_i -= G_SI * bh.mass_kg * pi.mass_kg / r_minus;
+                    }
+                }
+
+                p.acc_m_s2 = acc_i;
+                p.du_dt = du_i;
+                local_out.push((phi_i, bh_recoil_i));
+            }
+            local_out
+        });
+
+    let mut grav_potential_j = 0.0;
+    if let Some(bh) = black_hole.as_mut() {
+        bh.acc_m_s2 = V3::default();
+    }
+    for chunk_vec in chunk_outputs {
+        for (phi_i, bh_recoil_i) in chunk_vec {
+            grav_potential_j += phi_i;
+            if let Some(bh) = black_hole.as_mut() {
+                bh.acc_m_s2 += bh_recoil_i;
+            }
         }
     }
 
@@ -1339,6 +1365,7 @@ impl CompactMergerSim {
             sim.visc_alpha,
             sim.visc_beta,
             sim.cooling_time_s,
+            sim.worker_threads,
         );
         sim.initial_mass_kg = sim.total_mass_kg();
         sim.initial_momentum = sim.total_momentum();
@@ -1425,6 +1452,7 @@ impl CompactMergerSim {
             cooling_time_s: 0.0,
             gw_reaction_enabled: true,
             gw_contact_radius_m: (ns1.radius_m + ns2.radius_m) * 1.08,
+            worker_threads: crate::threaded_fx::default_worker_threads(),
             body_markers: vec![
                 ("NS-1 (1.40 Msun)", ns1.mass_solar(), ns1.radius_m, true),
                 ("NS-2 (1.35 Msun)", ns2.mass_solar(), ns2.radius_m, true),
@@ -1503,6 +1531,7 @@ impl CompactMergerSim {
             cooling_time_s: 0.0,
             gw_reaction_enabled: false,
             gw_contact_radius_m: wd1.radius_m + wd2.radius_m,
+            worker_threads: crate::threaded_fx::default_worker_threads(),
             body_markers: vec![
                 ("WD-1 (0.95 Msun)", wd1.mass_solar(), wd1.radius_m, false),
                 ("WD-2 (0.85 Msun)", wd2.mass_solar(), wd2.radius_m, false),
@@ -1587,6 +1616,7 @@ impl CompactMergerSim {
             cooling_time_s: 0.0,
             gw_reaction_enabled: false,
             gw_contact_radius_m: wd1.radius_m + wd2.radius_m,
+            worker_threads: crate::threaded_fx::default_worker_threads(),
             body_markers: vec![
                 ("WD-1 (0.85 Msun)", wd1.mass_solar(), wd1.radius_m, false),
                 ("WD-2 (0.52 Msun)", wd2.mass_solar(), wd2.radius_m, false),
@@ -1656,6 +1686,7 @@ impl CompactMergerSim {
             cooling_time_s: 45.0,
             gw_reaction_enabled: false,
             gw_contact_radius_m: 0.0,
+            worker_threads: crate::threaded_fx::default_worker_threads(),
             body_markers: vec![("WD (0.65 Msun)", wd.mass_solar(), wd.radius_m, false)],
             prev_gw_phase: 0.0,
             has_prev_gw_phase: false,
@@ -1732,6 +1763,7 @@ impl CompactMergerSim {
             cooling_time_s: 0.015,
             gw_reaction_enabled: false,
             gw_contact_radius_m: 0.0,
+            worker_threads: crate::threaded_fx::default_worker_threads(),
             body_markers: vec![("NS (1.40 Msun)", ns.mass_solar(), ns.radius_m, true)],
             prev_gw_phase: 0.0,
             has_prev_gw_phase: false,
@@ -1798,6 +1830,7 @@ impl CompactMergerSim {
             cooling_time_s: 2.4e4,
             gw_reaction_enabled: false,
             gw_contact_radius_m: 0.0,
+            worker_threads: crate::threaded_fx::default_worker_threads(),
             body_markers: vec![],
             prev_gw_phase: 0.0,
             has_prev_gw_phase: false,
@@ -1914,6 +1947,7 @@ impl CompactMergerSim {
             self.visc_alpha,
             self.visc_beta,
             self.cooling_time_s,
+            self.worker_threads,
         );
 
         // 3. Apply 2.5PN Peters-Mathews GW radiation-reaction orbital inspiral prior to contact
@@ -2318,6 +2352,7 @@ mod tests {
             sim_direct.visc_alpha,
             sim_direct.visc_beta,
             0.0,
+            1,
         );
         compute_forces_and_thermo(
             &mut bh_particles,
@@ -2330,6 +2365,7 @@ mod tests {
             sim_direct.visc_alpha,
             sim_direct.visc_beta,
             0.0,
+            4,
         );
         let mut err_sq = 0.0;
         let mut ref_sq = 0.0;

@@ -51,6 +51,22 @@ cargo run --release --bin blighted-galaxy -- --demo-merger bh-eats-star
 
 See [BG-PHY-28 physics workpaper](workpapers/physics/COMPACT_MERGERS_AND_TDE.md) for TOV/Hinderer Love-number validation, Monaghan–Balsara shock heating, Kerr–Paczyński–Wiita TDE dynamics, and committed CSV benchmarks.
 
+## BG-PHY-29: Multi-Threaded Dynamic Lighting, Wave Fronts, Spacetime Ripples & SPH Parallelism
+
+Both `compact_merger_lab` and `blighted-galaxy` (all Combat modes `1`/`2`/`4–7` plus embedded `F3` Mergers) now run a deterministic, zero-external-dependency multi-threaded lighting, wave-front, spacetime-ripple, and particle engine backed by a persistent scoped worker pool (`src/worker_pool.rs`, `src/wave_field.rs`, `src/threaded_fx.rs`):
+
+- **2D Isotropic Wave-Front PDE (`WaveFrontGrid`):** 9-point Patra–Karttunen isotropic Laplacian with CFL sub-stepping, Mur 1st-order absorbing walls, and diffusing RGB chromatic channels driven by merger bounces, Type Ia ignition, black-hole horizon feeding, relativistic projectile wakes, Hawking EMPs, and M3 boxing impacts.
+- **Dynamic Multi-Light Volumetric Scattering & Wave Speculars (`ThreadedFxCore`):** Fast algebraic $(1 + d^2/r^2)^{-3/2}$ point lighting with Blinn–Phong specular glints off wave-front crests and up to `8,192` gravity/Kerr/wave-coupled lit particles with event-horizon swallowing & shadow masking.
+- **Diffeomorphic Kerr Funnel & Retarded Quadrupolar GW Spacetime Ripples (`SpacetimeRippleField`):** Strictly non-folding monotone gravitational funnels + bounded Lense–Thirring azimuthal frame dragging + finite-speed retarded $m=2$ transverse-traceless $+/\times$ GW metric strain across a `52 × 30` warped geodesic lattice.
+- **Fused Parallel 3D SPH + Barnes–Hut (`compact_hydro.rs`) & Scaling Benchmark (`threaded_fx_bench`):** Persistent worker pool achieves `6.56 ms/frame` (`2.66x` overall / `3.66x` lighting speedup) on `224×128 / 24L / 6,144P` and `19.37 ms/step` (`3.80x` speedup at `T=8`) on `N = 1,024` 3D BNS SPH + Barnes–Hut with 100% bitwise determinism across all thread counts.
+- **Live Controls:** **`L`** cycles dynamic lighting (`FULL` / `SUBTLE` / `OFF`), **`O`** toggles the warped spacetime geodesic lattice & GW caustics, and **`P`** injects an interactive shock-wave ring & lit spark burst.
+
+~~~sh
+cargo run --release --bin threaded_fx_bench -- --csv data/bg-phy29/threaded-fx-scaling.csv
+~~~
+
+See [BG-PHY-29 workpaper](workpapers/physics/THREADED_LIGHTING_WAVES_SPACETIME.md) and [committed scaling benchmark CSV](data/bg-phy29/threaded-fx-scaling.csv).
+
 ## Strategic campaign (BG-STR-06) & M3 Contact Boxing
 
 The galactic map and SI physics encounters now share a deterministic strategic campaign with **Episodes XVII–XXII** progression, a **causal Patricia Trie world simulation**, **Great Aunt Weena's autonomous industrial/Guf planner**, **Convoy Escort** & **0.76c Halo Strike** tactical encounters, **Save Schema v3** (with clean v2 migration), and **M3 Transhuman Close-Contact Boxing & Morphogenesis**.
