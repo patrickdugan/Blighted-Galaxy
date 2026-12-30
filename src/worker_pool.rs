@@ -60,6 +60,12 @@ pub struct WorkerPool {
 
 impl WorkerPool {
     pub fn new(max_workers: usize) -> Self {
+        #[cfg(target_arch = "wasm32")]
+        let max_workers = {
+            let _ = max_workers;
+            1usize
+        };
+        #[cfg(not(target_arch = "wasm32"))]
         let max_workers = max_workers.clamp(1, MAX_POOL_WORKERS);
         let bg_count = max_workers.saturating_sub(1);
         let mut channels = Vec::with_capacity(bg_count);
@@ -373,11 +379,18 @@ fn worker_loop(shared: Arc<PoolShared>, w_idx: usize, tid: usize) {
 pub fn global_pool() -> &'static WorkerPool {
     static POOL: OnceLock<WorkerPool> = OnceLock::new();
     POOL.get_or_init(|| {
-        let cores = thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(4)
-            .clamp(1, 16);
-        WorkerPool::new(cores)
+        #[cfg(target_arch = "wasm32")]
+        {
+            WorkerPool::new(1)
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let cores = thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(4)
+                .clamp(1, 16);
+            WorkerPool::new(cores)
+        }
     })
 }
 

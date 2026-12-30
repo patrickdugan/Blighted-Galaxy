@@ -2330,7 +2330,7 @@ async fn run_game(args: Vec<String>) {
                 if merger_lab.is_none() {
                     merger_lab = Some(EmbeddedMergerLab::new(
                         CompactScenario::BinaryNeutronStarMerger,
-                        576,
+                        if cfg!(target_arch = "wasm32") { 384 } else { 576 },
                     ));
                 }
                 Screen::MergerLab

@@ -12,7 +12,34 @@ use crate::worker_pool::global_pool;
 use macroquad::miniquad::{BlendFactor, BlendState, BlendValue, Equation};
 use macroquad::models::{draw_mesh, Mesh, Vertex};
 use macroquad::prelude::*;
-use std::time::Instant;
+
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Copy)]
+struct StageClock(std::time::Instant);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl StageClock {
+    fn now() -> Self {
+        Self(std::time::Instant::now())
+    }
+    fn elapsed_ms(self) -> f32 {
+        self.0.elapsed().as_secs_f32() * 1000.0
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+#[derive(Clone, Copy)]
+struct StageClock(f64);
+
+#[cfg(target_arch = "wasm32")]
+impl StageClock {
+    fn now() -> Self {
+        Self(macroquad::miniquad::date::now())
+    }
+    fn elapsed_ms(self) -> f32 {
+        ((macroquad::miniquad::date::now() - self.0) * 1000.0) as f32
+    }
+}
 
 pub const MAX_DYNAMIC_LIGHTS: usize = 64;
 pub const MAX_LIT_PARTICLES: usize = 8_192;
@@ -122,10 +149,17 @@ impl FastRng {
 
 /// Default worker thread count tuned for P-core throughput and minimal sync jitter.
 pub fn default_worker_threads() -> usize {
-    std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(4)
-        .clamp(1, 8)
+    #[cfg(target_arch = "wasm32")]
+    {
+        1
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .clamp(1, 8)
+    }
 }
 
 /// Headless multi-threaded FX simulation core (wave PDE + spacetime ripples + dynamic lighting + lit particles).
@@ -299,28 +333,28 @@ impl ThreadedFxCore {
     /// 3. Gravity/Kerr/wavefront-coupled lit particle simulation & lighting accumulation
     /// 4. Warped spacetime geodesic coordinate lattice
     pub fn step_and_shade(&mut self, dt_s: f32) {
-        let t_all = Instant::now();
+        let t_all = StageClock::now();
         let dt = dt_s.clamp(0.0, 0.05);
         self.time_s += dt;
         let threads = self.worker_threads.max(1);
 
         // Stage 1: Multi-threaded 2D wave-front PDE
-        let t_wave = Instant::now();
+        let t_wave = StageClock::now();
         self.waves.step_parallel(dt, threads);
-        let wave_ms = t_wave.elapsed().as_secs_f32() * 1000.0;
+        let wave_ms = t_wave.elapsed_ms();
 
         // Stage 2: Multi-threaded volumetric lighting + wave-front speculars + spacetime caustics
-        let t_light = Instant::now();
+        let t_light = StageClock::now();
         self.shade_field_parallel(threads);
-        let light_ms = t_light.elapsed().as_secs_f32() * 1000.0;
+        let light_ms = t_light.elapsed_ms();
 
         // Stage 3: Multi-threaded lit particle advection & per-particle dynamic lighting
-        let t_part = Instant::now();
+        let t_part = StageClock::now();
         self.step_particles_parallel(dt, threads);
-        let particle_ms = t_part.elapsed().as_secs_f32() * 1000.0;
+        let particle_ms = t_part.elapsed_ms();
 
         // Stage 4: Multi-threaded spacetime geodesic lattice displacement
-        let t_lat = Instant::now();
+        let t_lat = StageClock::now();
         let mut peak_strain = 0.0_f32;
         if self.show_spacetime_grid {
             self.geodesic_lattice = self
@@ -330,7 +364,7 @@ impl ThreadedFxCore {
                 peak_strain = peak_strain.max(v[2]);
             }
         }
-        let lattice_ms = t_lat.elapsed().as_secs_f32() * 1000.0;
+        let lattice_ms = t_lat.elapsed_ms();
 
         self.stats = ThreadedFxStats {
             worker_threads: threads,
@@ -338,7 +372,7 @@ impl ThreadedFxCore {
             light_ms,
             particle_ms,
             lattice_ms,
-            total_ms: t_all.elapsed().as_secs_f32() * 1000.0,
+            total_ms: t_all.elapsed_ms(),
             active_lights: self.lights.len(),
             active_particles: self.particles.len(),
             peak_wave_amp: self.waves.peak_amplitude,
@@ -691,6 +725,8 @@ pub struct ThreadedFxRenderer {
 
 impl ThreadedFxRenderer {
     pub fn new(grid_w: usize, grid_h: usize) -> Self {
+        #[cfg(target_arch = "wasm32")]
+        let (grid_w, grid_h) = (grid_w.min(128), grid_h.min(72));
         let aspect = (screen_width() / screen_height().max(1.0)).clamp(0.8, 3.0);
         let core = ThreadedFxCore::new(grid_w, grid_h, aspect);
         let img = Image {

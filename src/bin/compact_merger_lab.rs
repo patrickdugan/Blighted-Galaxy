@@ -39,7 +39,7 @@ fn parse_args() -> CliOpts {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut opts = CliOpts {
         scenario: CompactScenario::BinaryNeutronStarMerger,
-        particles: 640,
+        particles: if cfg!(target_arch = "wasm32") { 384 } else { 640 },
         render_anim_dir: None,
         frames: 6,
         steps_per_frame: 75,

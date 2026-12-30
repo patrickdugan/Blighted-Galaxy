@@ -1,0 +1,72 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Blighted Galaxy WASM Stage</title>
+  <style>
+    html, body, canvas {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      position: absolute;
+      background: #05060d;
+      z-index: 0;
+      outline: none;
+    }
+    #loading {
+      position: fixed;
+      inset: 0;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 10px;
+      background: #060814;
+      color: #38e8ff;
+      font-family: ui-monospace, Consolas, monospace;
+      font-size: 13px;
+      letter-spacing: 0.08em;
+      z-index: 10;
+      pointer-events: none;
+      transition: opacity 0.35s ease;
+    }
+    #loading.hidden { opacity: 0; }
+    .sub { color: #8b99c4; font-size: 11px; }
+  </style>
+</head>
+<body>
+  <div id="loading">
+    <div id="status">LOADING WEBASSEMBLY ENGINE...</div>
+    <div class="sub">CLICK CANVAS TO FOCUS KEYBOARD CONTROLS</div>
+  </div>
+  <canvas id="glcanvas" tabindex="1"></canvas>
+  <script src="mq_js_bundle.js"></script>
+  <script>
+    const params = new URLSearchParams(window.location.search);
+    const wasm = params.get("wasm") || "blighted-galaxy.wasm";
+    const statusEl = document.getElementById("status");
+    const loadingEl = document.getElementById("loading");
+    const cv = document.getElementById("glcanvas");
+
+    statusEl.textContent = "BOOTING " + wasm.toUpperCase() + " ...";
+    window.addEventListener("pointerdown", () => cv.focus());
+    window.addEventListener("keydown", () => cv.focus(), { capture: true });
+
+    // Hide loading splash once first WebGL frame renders
+    let frames = 0;
+    function watchBoot() {
+      frames += 1;
+      if (frames > 8) {
+        loadingEl.classList.add("hidden");
+        cv.focus();
+      } else {
+        requestAnimationFrame(watchBoot);
+      }
+    }
+    requestAnimationFrame(watchBoot);
+    load(wasm);
+  </script>
+</body>
+</html>
