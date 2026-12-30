@@ -109,10 +109,15 @@ impl Craft {
         lorentz_gamma(self.vel_m_s.len()).unwrap_or(f64::INFINITY)
     }
     pub fn tick(&mut self,dt:Seconds,thrust_m_s2:f64,fields:&[SiBody]) {
+        self.tick_vec(dt,self.heading()*thrust_m_s2,fields);
+    }
+    /// Relativistic craft update with an arbitrary thrust acceleration vector (enabling
+    /// omnidirectional twin-stick / WASD arcade maneuvering while aiming with the mouse).
+    pub fn tick_vec(&mut self,dt:Seconds,thrust_vec_m_s2:V2,fields:&[SiBody]) {
         if dt.0==0.0 {return;}
-        assert!(thrust_m_s2.is_finite());
+        assert!(thrust_vec_m_s2.x.is_finite()&&thrust_vec_m_s2.y.is_finite());
         let old=self.vel_m_s;
-        let acc=self.heading()*thrust_m_s2+gravitational_field_at(self.pos_m,fields);
+        let acc=thrust_vec_m_s2+gravitational_field_at(self.pos_m,fields);
         let momentum=old*self.gamma()+acc*dt.0;
         self.vel_m_s=velocity_from_specific_momentum(momentum);
         let mid=(old+self.vel_m_s)*0.5;
@@ -247,18 +252,23 @@ impl SiJoust {
     }
     pub fn last_impact(&self)->Option<&ImpactEvent> {self.events.last()}
     pub fn step(&mut self,dt:Seconds,input:Control) {
+        let thrust_vec=V2::from_angle(input.player_facing_rad)*input.player_thrust_m_s2;
+        self.step_with_thrust_vec(dt,thrust_vec,input.player_facing_rad,input.fire_player);
+    }
+    /// Advance intercept with decoupled mouse-aim heading and arbitrary omnidirectional thrust vector.
+    pub fn step_with_thrust_vec(&mut self,dt:Seconds,player_thrust_vec_m_s2:V2,player_facing_rad:f64,fire_player:bool) {
         assert!(dt.0>=0.0 && dt.0<=0.1);
         if dt.0==0.0 {return;}
-        self.player.facing_rad=input.player_facing_rad;
+        self.player.facing_rad=player_facing_rad;
         let player_before=self.player.pos_m;
         let opponent_before=self.opponent.pos_m;
         let escort_before=self.escorts.iter().map(|e|e.craft.pos_m)
             .collect::<Vec<_>>();
-        self.player.tick(dt,input.player_thrust_m_s2,&[self.sun]);
+        self.player.tick_vec(dt,player_thrust_vec_m_s2,&[self.sun]);
         let facing=(self.player.pos_m-self.opponent.pos_m).normalized();
         self.opponent.facing_rad=facing.y.atan2(facing.x);
         self.opponent.tick(dt,0.0,&[self.sun]);
-        if input.fire_player && self.time_s>=self.next_player_shot_s &&
+        if fire_player && self.time_s>=self.next_player_shot_s &&
             self.player.alive()&&self.ammo_units>=self.player_weapon.ammo_cost(){
             let offsets:&[f64]=if self.player_weapon==WeaponKind::Fan {
                 &[-0.072,0.0,0.072]

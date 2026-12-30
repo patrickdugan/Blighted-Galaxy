@@ -22,7 +22,7 @@ use blighted_galaxy::overworld_nav::{OverworldNav, OverworldUiAction};
 use blighted_galaxy::physics::{AU_M, C_SI, G_SI, SOLAR_MASS_KG};
 use blighted_galaxy::pixel_sprites::{MonsterId, SpriteAtlas, ANIM_FRAMES};
 use blighted_galaxy::si_bridge::{
-    CameraMeters, Control, Metres, Seconds, SiJoust, SiTidalEncounter, WeaponKind,
+    CameraMeters, Metres, Seconds, SiJoust, SiTidalEncounter, WeaponKind,
 };
 use blighted_galaxy::strategy::{Faction, TacticalKind, TacticalOutcome};
 use blighted_galaxy::synth_audio::{
@@ -231,6 +231,9 @@ struct Game {
     player_flash_s: f32,
     hawking_cooldown_s: f32,
     boosting: bool,
+    return_to_galaxy: bool,
+    manual_zoom_override: bool,
+    last_thrust_dir: V2,
 }
 
 const DELTA: f64 = 1.0 / 120.0;
@@ -298,7 +301,7 @@ impl Game {
             displayed_latest_time_s: -1.0,
             mission_name: None,
             mission_profile: None,
-            tidal_tug_budget: 0,
+            tidal_tug_budget: 6,
             demo_preview: false,
             boxing_requested_form: None,
             boxing_strike_queued: false,
@@ -316,6 +319,9 @@ impl Game {
             player_flash_s: 0.0,
             hawking_cooldown_s: 0.0,
             boosting: false,
+            return_to_galaxy: false,
+            manual_zoom_override: false,
+            last_thrust_dir: V2::default(),
         }
     }
 
@@ -463,7 +469,183 @@ impl Game {
         }
     }
 
-    fn input(&mut self, audio: &LiveAudioHandle, campaign: CampaignId, chapter_idx: usize) {
+    fn combat_bar_pills(&self) -> Vec<(Rect, &'static str, Color, bool)> {
+        let sw = screen_width();
+        let sh = screen_height();
+        let y = sh - 54.0;
+        let h = 24.0;
+        let gap = 6.0;
+        let specs: Vec<(&'static str, f32, Color, bool)> = match self.mode {
+            Mode::Intercept => {
+                let unlocks = self
+                    .mission_profile
+                    .map(|p| (p.siege_unlocked, p.fan_unlocked))
+                    .unwrap_or((true, true));
+                vec![
+                    ("[4] RKM", 72.0, SKYBLUE, self.intercept.player_weapon == WeaponKind::Standard),
+                    ("[5] SIEGE", 86.0, if unlocks.0 { GOLD } else { DARKGRAY }, self.intercept.player_weapon == WeaponKind::Siege),
+                    ("[6] FLAK", 78.0, if unlocks.1 { ORANGE } else { DARKGRAY }, self.intercept.player_weapon == WeaponKind::Fan),
+                    ("[F] EMP", 74.0, MAGENTA, self.fx.overdrive >= 0.45 && self.hawking_cooldown_s <= 0.0),
+                    ("[L] LIGHT", 82.0, SKYBLUE, false),
+                    ("[O] GRID", 76.0, VIOLET, false),
+                    ("[TAB] GALAXY", 104.0, GOLD, false),
+                ]
+            }
+            Mode::Boxing => vec![
+                ("[1] STREAM", 86.0, SKYBLUE, self.boxing.player.form == MorphForm::Streamlined),
+                ("[2] AEGIS", 82.0, GOLD, self.boxing.player.form == MorphForm::AegisGuard),
+                ("[3] STRIKER", 92.0, ORANGE, self.boxing.player.form == MorphForm::StrikerLimb),
+                ("[4] SWARM", 84.0, GREEN, self.boxing.player.form == MorphForm::SwarmErode),
+                ("[5] SINGUL", 88.0, MAGENTA, self.boxing.player.form == MorphForm::SingularityCore),
+                ("[F] PULSE", 82.0, SKYBLUE, false),
+                ("[TAB] GALAXY", 104.0, GOLD, false),
+            ],
+            Mode::Tidal => vec![
+                ("[A] PULL INTO BH", 132.0, GOLD, self.tidal_tug_budget > 0),
+                ("[D] PUSH OUTWARD", 132.0, SKYBLUE, self.tidal_tug_budget > 0),
+                ("[Q] SLOWER", 90.0, LIGHTGRAY, false),
+                ("[E] FASTER", 90.0, LIGHTGRAY, false),
+                ("[TAB] GALAXY", 104.0, GOLD, false),
+            ],
+        };
+        let total_w: f32 = specs.iter().map(|s| s.1).sum::<f32>() + gap * (specs.len().saturating_sub(1) as f32);
+        let mut x = ((sw - total_w) * 0.5).max(316.0).min((sw - total_w - 12.0).max(12.0));
+        let mut out = Vec::with_capacity(specs.len());
+        for (lbl, w, col, active) in specs {
+            out.push((Rect::new(x, y, w, h), lbl, col, active));
+            x += w + gap;
+        }
+        out
+    }
+
+    fn trigger_emp_pulse(&mut self, audio: &LiveAudioHandle) {
+        if !self.intercept.player.alive() || self.hawking_cooldown_s > 0.0 || self.fx.overdrive < 0.45 {
+            return;
+        }
+        self.fx.overdrive = (self.fx.overdrive - 0.45).max(0.0);
+        self.hawking_cooldown_s = 3.0;
+        let origin = self.intercept.player.pos_m;
+        let blast_r = 210.0e6;
+        let before_n = self.intercept.rounds.len();
+        self.intercept
+            .rounds
+            .retain(|r| r.is_player || (r.pos_m - origin).len() > blast_r);
+        let cleared = before_n.saturating_sub(self.intercept.rounds.len());
+        if self.intercept.opponent.alive()
+            && (self.intercept.opponent.pos_m - origin).len() < blast_r * 1.4
+        {
+            let shock = self.intercept.opponent.shield_capacity_j * 0.14;
+            self.intercept.opponent.shield_energy_j =
+                (self.intercept.opponent.shield_energy_j - shock).max(0.0);
+            self.boss_flash_s = 0.25;
+        }
+        for esc in &mut self.intercept.escorts {
+            if esc.craft.alive() && (esc.craft.pos_m - origin).len() < blast_r * 1.4 {
+                let shock = esc.craft.shield_capacity_j * 0.35;
+                esc.craft.shield_energy_j = (esc.craft.shield_energy_j - shock).max(0.0);
+            }
+        }
+        audio.play_sfx(SfxKind::HawkingPop, 0.0);
+        self.fx.add_shake(14.0);
+        self.fx.trigger_hitstop(0.045, MAGENTA, 0.34);
+        self.fx.spawn_ring(origin, 12.0, 220.0, 0.65, 4.0, MAGENTA);
+        self.fx.spawn_ring(origin, 6.0, 145.0, 0.45, 2.5, SKYBLUE);
+        self.fx.spawn_burst(
+            origin,
+            self.intercept.player.vel_m_s * 0.2,
+            95,
+            1.2e7,
+            6.5e7,
+            MAGENTA,
+            SKYBLUE,
+            2.5,
+            5.5,
+            0.85,
+            0.2,
+        );
+        let label = if cleared > 0 {
+            format!("HAWKING EMP! -{cleared} RKM")
+        } else {
+            "HAWKING EMP PULSE!".into()
+        };
+        self.fx.spawn_popup(origin, label, MAGENTA, 20.0);
+    }
+
+    fn apply_tidal_burn(&mut self, inward: bool, audio: &LiveAudioHandle) {
+        if MissionProfile::apply_tidal_tug(
+            &mut self.tidal,
+            inward,
+            &mut self.tidal_tug_budget,
+        ) {
+            audio.play_sfx(SfxKind::Afterburner, if inward { -0.3 } else { 0.3 });
+            self.fx.add_shake(if inward { 6.5 } else { 5.0 });
+            let col = if inward { GOLD } else { SKYBLUE };
+            self.fx.spawn_ring(self.tidal.white_dwarf.pos_m, 10.0, 68.0, 0.45, 2.5, col);
+            self.fx.spawn_popup(
+                self.tidal.white_dwarf.pos_m,
+                if inward { "INWARD TUG -> CLOSER TO BH!" } else { "OUTWARD TUG +80 km/s" },
+                col,
+                17.0,
+            );
+        }
+    }
+
+    fn input(
+        &mut self,
+        audio: &LiveAudioHandle,
+        campaign: CampaignId,
+        chapter_idx: usize,
+        combat_fx: &mut ThreadedFxRenderer,
+    ) {
+        let mouse = vec2(mouse_position().0, mouse_position().1);
+        let mut clicked_bar = false;
+        if is_mouse_button_pressed(MouseButton::Left) {
+            let pills = self.combat_bar_pills();
+            for (idx, (rect, _, _, _)) in pills.iter().enumerate() {
+                if rect.contains(mouse) {
+                    clicked_bar = true;
+                    audio.play_sfx(SfxKind::UiSelect, 0.0);
+                    match self.mode {
+                        Mode::Intercept => {
+                            let unlocks = self
+                                .mission_profile
+                                .map(|p| (p.siege_unlocked, p.fan_unlocked))
+                                .unwrap_or((true, true));
+                            match idx {
+                                0 => self.intercept.player_weapon = WeaponKind::Standard,
+                                1 if unlocks.0 => self.intercept.player_weapon = WeaponKind::Siege,
+                                2 if unlocks.1 => self.intercept.player_weapon = WeaponKind::Fan,
+                                3 => self.trigger_emp_pulse(audio),
+                                4 => combat_fx.core.lighting_mode = combat_fx.core.lighting_mode.next(),
+                                5 => combat_fx.core.show_spacetime_grid = !combat_fx.core.show_spacetime_grid,
+                                6 => self.return_to_galaxy = true,
+                                _ => {}
+                            }
+                        }
+                        Mode::Boxing => match idx {
+                            0 => self.boxing_requested_form = Some(MorphForm::Streamlined),
+                            1 => self.boxing_requested_form = Some(MorphForm::AegisGuard),
+                            2 => self.boxing_requested_form = Some(MorphForm::StrikerLimb),
+                            3 => self.boxing_requested_form = Some(MorphForm::SwarmErode),
+                            4 => self.boxing_requested_form = Some(MorphForm::SingularityCore),
+                            5 => self.boxing_pulse_queued = true,
+                            6 => self.return_to_galaxy = true,
+                            _ => {}
+                        },
+                        Mode::Tidal => match idx {
+                            0 => self.apply_tidal_burn(true, audio),
+                            1 => self.apply_tidal_burn(false, audio),
+                            2 => self.sim_rate = (self.sim_rate / 2.0).max(0.125),
+                            3 => self.sim_rate = (self.sim_rate * 2.0).min(64.0),
+                            4 => self.return_to_galaxy = true,
+                            _ => {}
+                        },
+                    }
+                    break;
+                }
+            }
+        }
+
         if self.mode != Mode::Boxing && self.mission_name.is_none() {
             if is_key_pressed(KeyCode::Key1) {
                 let cast = encounter_cast(campaign, TacticalKind::Intercept, None, None, chapter_idx);
@@ -532,10 +714,15 @@ impl Game {
                     );
                 }
             }
-            if is_key_pressed(KeyCode::Space) {
+            if is_key_pressed(KeyCode::Space)
+                || (!clicked_bar && is_mouse_button_pressed(MouseButton::Left))
+            {
                 self.boxing_strike_queued = true;
             }
-            if is_key_pressed(KeyCode::F) || is_key_pressed(KeyCode::E) {
+            if is_key_pressed(KeyCode::F)
+                || is_key_pressed(KeyCode::E)
+                || is_mouse_button_pressed(MouseButton::Right)
+            {
                 self.boxing_pulse_queued = true;
             }
             let (_, scroll) = mouse_wheel();
@@ -594,95 +781,29 @@ impl Game {
                 self.intercept.player_weapon = WeaponKind::Fan;
                 audio.play_sfx(SfxKind::UiSelect, -0.3);
             }
-            // Arcade Hawking / EMP Counter-Pulse (F): clears inbound RKMs & shocks close enemies!
-            if is_key_pressed(KeyCode::F)
-                && self.intercept.player.alive()
-                && self.hawking_cooldown_s <= 0.0
-                && self.fx.overdrive >= 0.45
-            {
-                self.fx.overdrive = (self.fx.overdrive - 0.45).max(0.0);
-                self.hawking_cooldown_s = 3.0;
-                let origin = self.intercept.player.pos_m;
-                let blast_r = 210.0e6;
-                let before_n = self.intercept.rounds.len();
-                self.intercept
-                    .rounds
-                    .retain(|r| r.is_player || (r.pos_m - origin).len() > blast_r);
-                let cleared = before_n.saturating_sub(self.intercept.rounds.len());
-                if self.intercept.opponent.alive()
-                    && (self.intercept.opponent.pos_m - origin).len() < blast_r * 1.4
-                {
-                    let shock = self.intercept.opponent.shield_capacity_j * 0.14;
-                    self.intercept.opponent.shield_energy_j =
-                        (self.intercept.opponent.shield_energy_j - shock).max(0.0);
-                    self.boss_flash_s = 0.25;
-                }
-                for esc in &mut self.intercept.escorts {
-                    if esc.craft.alive() && (esc.craft.pos_m - origin).len() < blast_r * 1.4 {
-                        let shock = esc.craft.shield_capacity_j * 0.35;
-                        esc.craft.shield_energy_j = (esc.craft.shield_energy_j - shock).max(0.0);
-                    }
-                }
-                audio.play_sfx(SfxKind::HawkingPop, 0.0);
-                self.fx.add_shake(14.0);
-                self.fx.trigger_hitstop(0.045, MAGENTA, 0.34);
-                self.fx.spawn_ring(origin, 12.0, 220.0, 0.65, 4.0, MAGENTA);
-                self.fx.spawn_ring(origin, 6.0, 145.0, 0.45, 2.5, SKYBLUE);
-                self.fx.spawn_burst(
-                    origin,
-                    self.intercept.player.vel_m_s * 0.2,
-                    95,
-                    1.2e7,
-                    6.5e7,
-                    MAGENTA,
-                    SKYBLUE,
-                    2.5,
-                    5.5,
-                    0.85,
-                    0.2,
-                );
-                let label = if cleared > 0 {
-                    format!("HAWKING EMP! -{cleared} RKM")
-                } else {
-                    "HAWKING EMP PULSE!".into()
-                };
-                self.fx.spawn_popup(origin, label, MAGENTA, 20.0);
+            if is_key_pressed(KeyCode::F) {
+                self.trigger_emp_pulse(audio);
             }
         }
-        if self.mode == Mode::Tidal && self.mission_profile.is_some() {
+        if self.mode == Mode::Tidal {
             if is_key_pressed(KeyCode::A) {
-                if MissionProfile::apply_tidal_tug(
-                    &mut self.tidal,
-                    true,
-                    &mut self.tidal_tug_budget,
-                ) {
-                    audio.play_sfx(SfxKind::Afterburner, -0.3);
-                    self.fx.add_shake(6.0);
-                    self.fx.spawn_ring(self.tidal.white_dwarf.pos_m, 10.0, 68.0, 0.45, 2.5, GOLD);
-                    self.fx.spawn_popup(self.tidal.white_dwarf.pos_m, "INWARD TUG -80 km/s", GOLD, 17.0);
-                }
+                self.apply_tidal_burn(true, audio);
             } else if is_key_pressed(KeyCode::D) {
-                if MissionProfile::apply_tidal_tug(
-                    &mut self.tidal,
-                    false,
-                    &mut self.tidal_tug_budget,
-                ) {
-                    audio.play_sfx(SfxKind::Afterburner, 0.3);
-                    self.fx.add_shake(5.0);
-                    self.fx.spawn_ring(self.tidal.white_dwarf.pos_m, 10.0, 68.0, 0.45, 2.5, SKYBLUE);
-                    self.fx.spawn_popup(self.tidal.white_dwarf.pos_m, "OUTWARD TUG +80 km/s", SKYBLUE, 17.0);
-                }
+                self.apply_tidal_burn(false, audio);
             }
         }
         let (_, scroll) = mouse_wheel();
         if scroll != 0.0 {
             self.camera.zoom((1.0 + scroll as f64 * 0.1).clamp(0.2, 3.0));
+            self.manual_zoom_override = true;
         }
         if is_key_down(KeyCode::X) {
             self.camera.zoom(1.03);
+            self.manual_zoom_override = true;
         }
         if is_key_down(KeyCode::Z) {
             self.camera.zoom(1.0 / 1.03);
+            self.manual_zoom_override = true;
         }
         if self.mode == Mode::Intercept {
             if self.manual_aim {
@@ -723,13 +844,56 @@ impl Game {
             return;
         }
 
-        let shift_down = is_key_down(KeyCode::LeftShift) || is_key_down(KeyCode::RightShift);
+        let shift_down = is_key_down(KeyCode::LeftShift)
+            || is_key_down(KeyCode::RightShift)
+            || is_mouse_button_down(MouseButton::Right);
         self.boosting = self.mode == Mode::Intercept && shift_down && self.fx.overdrive > 0.04;
         if self.boosting {
             self.fx.overdrive = (self.fx.overdrive - dt_f32 * 0.28).max(0.0);
         } else {
             self.fx.overdrive = (self.fx.overdrive + dt_f32 * 0.065).min(1.0);
         }
+
+        // Compute intuitive omnidirectional WASD thrust (in mouse-aim mode) + LMB/Space firing!
+        let mouse = vec2(mouse_position().0, mouse_position().1);
+        let over_bar = self.combat_bar_pills().iter().any(|(r, _, _, _)| r.contains(mouse));
+        let fire_intercept = is_key_down(KeyCode::Space)
+            || (!over_bar && is_mouse_button_down(MouseButton::Left));
+        let intercept_thrust_dir = if self.mode == Mode::Intercept {
+            if self.manual_aim {
+                if is_key_down(KeyCode::W) || self.boosting {
+                    V2::from_angle(self.facing_rad)
+                } else if is_key_down(KeyCode::S) {
+                    V2::from_angle(self.facing_rad) * -0.6
+                } else {
+                    V2::default()
+                }
+            } else {
+                let mut d = V2::default();
+                if is_key_down(KeyCode::W) || is_key_down(KeyCode::Up) {
+                    d.y -= 1.0;
+                }
+                if is_key_down(KeyCode::S) || is_key_down(KeyCode::Down) {
+                    d.y += 1.0;
+                }
+                if is_key_down(KeyCode::A) || is_key_down(KeyCode::Left) {
+                    d.x -= 1.0;
+                }
+                if is_key_down(KeyCode::D) || is_key_down(KeyCode::Right) {
+                    d.x += 1.0;
+                }
+                if d.len_sq() > 0.0 {
+                    d.normalized()
+                } else if self.boosting {
+                    V2::from_angle(self.facing_rad)
+                } else {
+                    V2::default()
+                }
+            }
+        } else {
+            V2::default()
+        };
+        self.last_thrust_dir = intercept_thrust_dir;
 
         let step = match self.mode {
             Mode::Intercept => DELTA,
@@ -742,20 +906,12 @@ impl Game {
             match self.mode {
                 Mode::Intercept => {
                     let boost_mult = if self.boosting { 2.4 } else { 1.0 };
-                    let thrust = if is_key_down(KeyCode::W) || self.boosting {
-                        0.02 * C_SI * boost_mult
-                    } else if is_key_down(KeyCode::S) {
-                        -0.012 * C_SI
-                    } else {
-                        0.0
-                    };
-                    self.intercept.step(
+                    let thrust_vec = intercept_thrust_dir * (0.024 * C_SI * boost_mult);
+                    self.intercept.step_with_thrust_vec(
                         Seconds(step),
-                        Control {
-                            player_thrust_m_s2: thrust,
-                            player_facing_rad: self.facing_rad,
-                            fire_player: is_key_down(KeyCode::Space),
-                        },
+                        thrust_vec,
+                        self.facing_rad,
+                        fire_intercept,
                     );
                 }
                 Mode::Tidal => {
@@ -781,7 +937,9 @@ impl Game {
                         move_dir.x += 1.0;
                     }
                     let req = self.boxing_requested_form.take();
-                    let strike = self.boxing_strike_queued || is_key_down(KeyCode::Space);
+                    let strike = self.boxing_strike_queued
+                        || is_key_down(KeyCode::Space)
+                        || (!over_bar && is_mouse_button_down(MouseButton::Left));
                     let pulse = self.boxing_pulse_queued;
                     self.boxing_strike_queued = false;
                     self.boxing_pulse_queued = false;
@@ -804,9 +962,9 @@ impl Game {
         // Emit pixel physics FX + audio SFX driven by real simulation state transitions!
         match self.mode {
             Mode::Intercept => {
-                // Player thruster exhaust jet sparks
-                if (is_key_down(KeyCode::W) || self.boosting) && self.intercept.player.alive() {
-                    let back = V2::from_angle(self.facing_rad + std::f64::consts::PI);
+                // Player thruster exhaust jet sparks opposite actual thrust vector!
+                if self.last_thrust_dir.len_sq() > 0.01 && self.intercept.player.alive() {
+                    let back = self.last_thrust_dir.normalized() * -1.0;
                     let nozzle = self.intercept.player.pos_m + back * 8.0e6;
                     let (pri, sec, count) = if self.boosting {
                         (MAGENTA, SKYBLUE, 5)
@@ -923,6 +1081,12 @@ impl Game {
 
                 let camera_target = (self.intercept.player.pos_m + self.intercept.opponent.pos_m) * 0.5;
                 self.camera.center_m += (camera_target - self.camera.center_m) * 0.08;
+                // Smooth auto-zoom keeps both YOU and the BOSS cleanly framed inside the viewport!
+                if !self.manual_zoom_override && self.intercept.player.alive() && self.intercept.opponent.alive() {
+                    let sep = (self.intercept.opponent.pos_m - self.intercept.player.pos_m).len();
+                    let target_mpp = Self::fit_intercept_scale(sep).0;
+                    self.camera.metres_per_pixel.0 += (target_mpp - self.camera.metres_per_pixel.0) * 0.04;
+                }
             }
             Mode::Tidal => {
                 if !self.prev_disrupted && self.tidal.disruption.is_some() {
@@ -983,31 +1147,51 @@ impl Game {
 
         if player.alive() {
             let sr = shield_player.max(26.0) + kick * 3.0;
-            // Subtle neon target-lead laser sight from player craft
+            // Clear aiming sight from player ship toward cursor + crisp cyan crosshair
             let aim = vec2(player.facing_rad.cos() as f32, player.facing_rad.sin() as f32);
-            draw_line(
-                a.x + aim.x * 26.0,
-                a.y + aim.y * 26.0,
-                a.x + aim.x * 130.0,
-                a.y + aim.y * 130.0,
-                1.2,
-                Color::new(0.26, 0.94, 1.0, 0.28 + kick * 0.14),
-            );
+            let mouse_v = vec2(mouse_position().0, mouse_position().1);
+            let sight_len = if self.manual_aim { 180.0 } else { (mouse_v - a).length().clamp(60.0, 520.0) };
+            let steps = (sight_len / 14.0).ceil().min(40.0) as usize;
+            for s in 2..steps {
+                if s % 2 == 1 { continue; }
+                let t0 = s as f32 / steps.max(1) as f32;
+                let t1 = (s as f32 + 0.6) / steps.max(1) as f32;
+                draw_line(
+                    a.x + aim.x * sight_len * t0,
+                    a.y + aim.y * sight_len * t0,
+                    a.x + aim.x * sight_len * t1,
+                    a.y + aim.y * sight_len * t1,
+                    1.4,
+                    Color::new(0.28, 0.96, 1.0, 0.42 + kick * 0.16),
+                );
+            }
+            if !self.manual_aim {
+                let cr = 9.0 + kick * 2.0;
+                draw_circle_lines(mouse_v.x, mouse_v.y, cr, 1.5, Color::new(0.32, 0.96, 1.0, 0.80));
+                draw_line(mouse_v.x - cr - 4.0, mouse_v.y, mouse_v.x - 4.0, mouse_v.y, 1.5, SKYBLUE);
+                draw_line(mouse_v.x + 4.0, mouse_v.y, mouse_v.x + cr + 4.0, mouse_v.y, 1.5, SKYBLUE);
+                draw_line(mouse_v.x, mouse_v.y - cr - 4.0, mouse_v.x, mouse_v.y - 4.0, 1.5, SKYBLUE);
+                draw_line(mouse_v.x, mouse_v.y + 4.0, mouse_v.x, mouse_v.y + cr + 4.0, 1.5, SKYBLUE);
+            }
             draw_circle(a.x, a.y, sr, Color::new(0.14, 0.72, 1.0, 0.10 * p_ratio));
-            draw_circle_lines(a.x, a.y, sr, 1.8, Color::new(0.28, 0.92, 1.0, 0.40 + 0.60 * p_ratio));
+            draw_circle_lines(a.x, a.y, sr, 1.8, Color::new(0.28, 0.92, 1.0, 0.45 + 0.55 * p_ratio));
             let tint = if self.player_flash_s > 0.0 { RED } else { WHITE };
             let p_rot = if is_upright_monster(self.cast.player_sprite) {
                 (self.fx.time_s * 1.2).sin() * 0.06
             } else {
                 player.facing_rad as f32
             };
-            atlas.draw_monster(self.cast.player_sprite, anim, a, 62.0, p_rot, tint);
+            atlas.draw_monster(self.cast.player_sprite, anim, a, 68.0, p_rot, tint);
+            // Crisp "YOU" chevron tag above player craft
+            draw_rectangle(a.x - 20.0, a.y - 48.0, 40.0, 15.0, Color::new(0.02, 0.06, 0.14, 0.88));
+            draw_rectangle_lines(a.x - 20.0, a.y - 48.0, 40.0, 15.0, 1.0, SKYBLUE);
+            draw_text("YOU", a.x - 13.0, a.y - 36.5, 13.0, SKYBLUE);
             // Compact player shield bar underneath
-            draw_rectangle(a.x - 28.0, a.y + 34.0, 56.0, 4.5, Color::new(0.04, 0.04, 0.10, 0.9));
-            draw_rectangle(a.x - 28.0, a.y + 34.0, 56.0 * p_ratio, 4.5, SKYBLUE);
+            draw_rectangle(a.x - 28.0, a.y + 36.0, 56.0, 5.0, Color::new(0.04, 0.04, 0.10, 0.9));
+            draw_rectangle(a.x - 28.0, a.y + 36.0, 56.0 * p_ratio, 5.0, SKYBLUE);
         }
 
-        // Boss Monster flagship!
+        // Boss Monster flagship + Predictive 0.72c Lead Reticle & Off-Screen Edge Arrow!
         if foe.alive() {
             let sr = shield_foe.max(38.0) + kick * 4.5;
             let boss_col = Color::new(self.cast.boss_tint[0], self.cast.boss_tint[1], self.cast.boss_tint[2], 1.0);
@@ -1019,12 +1203,35 @@ impl Game {
                 foe.facing_rad as f32
             };
             let tint = if self.boss_flash_s > 0.0 { Color::new(1.0, 0.95, 0.75, 1.0) } else { WHITE };
-            atlas.draw_monster(self.cast.boss_sprite, anim, b, 88.0 + kick * 6.0, boss_rot, tint);
+            atlas.draw_monster(self.cast.boss_sprite, anim, b, 92.0 + kick * 6.0, boss_rot, tint);
+            // Predictive relativistic lead pip showing where to aim for 0.72c intercept!
+            let rel_dist = (foe.pos_m - player.pos_m).len();
+            let t_flight = (rel_dist / (0.72 * C_SI)).min(4.0);
+            let lead_world = foe.pos_m + (foe.vel_m_s - player.vel_m_s) * t_flight;
+            let lead_px = self.screen(lead_world);
+            if (lead_px - b).length() > 14.0 {
+                draw_line(b.x, b.y, lead_px.x, lead_px.y, 1.0, Color::new(1.0, 0.85, 0.30, 0.45));
+                draw_circle_lines(lead_px.x, lead_px.y, 10.0 + kick * 2.0, 1.6, GOLD);
+                draw_text("LEAD", lead_px.x + 12.0, lead_px.y + 4.0, 12.0, GOLD);
+            }
+            // Off-screen boss pointer if boss drifts outside screen bounds
+            let sw = screen_width();
+            let sh = screen_height();
+            if b.x < 36.0 || b.x > sw - 36.0 || b.y < 140.0 || b.y > sh - 70.0 {
+                let dir = (b - vec2(sw * 0.5, sh * 0.5)).normalize_or_zero();
+                let edge = vec2(
+                    (sw * 0.5 + dir.x * (sw * 0.44)).clamp(48.0, sw - 48.0),
+                    (sh * 0.5 + dir.y * (sh * 0.38)).clamp(152.0, sh - 84.0),
+                );
+                let perp = vec2(-dir.y, dir.x);
+                draw_triangle(edge + dir * 12.0, edge - dir * 8.0 + perp * 7.0, edge - dir * 8.0 - perp * 7.0, MAGENTA);
+                draw_text(&format!("BOSS {:.0}Mm", rel_dist / 1e6), edge.x - 28.0, edge.y + 20.0, 12.5, GOLD);
+            }
             // Compact floating boss HP bar directly below sprite
-            let bw = 78.0;
-            draw_rectangle(b.x - bw * 0.5, b.y + 46.0, bw, 6.0, Color::new(0.05, 0.04, 0.10, 0.9));
-            draw_rectangle(b.x - bw * 0.5, b.y + 46.0, bw * e_ratio, 6.0, MAGENTA);
-            draw_rectangle_lines(b.x - bw * 0.5, b.y + 46.0, bw, 6.0, 1.0, GOLD);
+            let bw = 82.0;
+            draw_rectangle(b.x - bw * 0.5, b.y + 48.0, bw, 6.0, Color::new(0.05, 0.04, 0.10, 0.9));
+            draw_rectangle(b.x - bw * 0.5, b.y + 48.0, bw * e_ratio, 6.0, MAGENTA);
+            draw_rectangle_lines(b.x - bw * 0.5, b.y + 48.0, bw, 6.0, 1.0, GOLD);
         }
 
         // Animated pixel-art enemy escorts
@@ -1133,15 +1340,38 @@ impl Game {
                 16.0,
                 WHITE,
             );
-            // Tidal gravity bridge indicator line
+            // Tidal gravity bridge indicator line + clear Roche Disruption Stress Gauge!
             draw_line(
                 white.x,
                 white.y,
                 bh.x,
                 bh.y,
-                1.2,
-                Color::new(0.45, 0.85, 1.0, (0.18 + q as f32 * 0.5).min(0.8)),
+                1.4,
+                Color::new(0.45, 0.85, 1.0, (0.24 + q as f32 * 0.6).min(0.85)),
             );
+            let sw = screen_width();
+            let sh = screen_height();
+            let gw = 360.0_f32.min(sw - 340.0).max(220.0);
+            let gx = ((sw - gw) * 0.5).max(316.0);
+            let gy = sh - 102.0;
+            let q_frac = (q as f32).clamp(0.0, 1.0);
+            draw_arcade_panel(gx, gy, gw, 38.0, if q_frac > 0.65 { MAGENTA } else { GOLD }, 0.90);
+            draw_text(
+                &format!("ROCHE TIDAL STRESS q = {:.3} / 1.00  |  TUGS LEFT: {}", q, self.tidal_tug_budget),
+                gx + 10.0,
+                gy + 16.0,
+                13.0,
+                GOLD,
+            );
+            draw_rectangle(gx + 10.0, gy + 22.0, gw - 20.0, 9.0, Color::new(0.05, 0.06, 0.12, 0.95));
+            draw_rectangle(
+                gx + 10.0,
+                gy + 22.0,
+                (gw - 20.0) * q_frac,
+                9.0,
+                lerp_color(SKYBLUE, MAGENTA, q_frac),
+            );
+            draw_rectangle_lines(gx + 10.0, gy + 22.0, gw - 20.0, 9.0, 1.0, WHITE);
         } else {
             let event = self.tidal.disruption.unwrap();
             let locus = self.screen(event.position_m);
@@ -1209,9 +1439,14 @@ impl Game {
             }
         }
 
-        // Crisp nearest-neighbor animated 32x32 morph sprite!
-        let sprite_sz = (r * 3.1).clamp(48.0, 74.0);
+        // Crisp 48x48 SNES animated transhuman morph sprite!
+        let sprite_sz = (r * 3.4).clamp(56.0, 82.0);
         atlas.draw_morph(d.form, is_player, anim, p, sprite_sz, d.facing_rad as f32, WHITE);
+        if is_player {
+            draw_rectangle(p.x - 20.0, p.y - sprite_sz * 0.56 - 16.0, 40.0, 15.0, Color::new(0.02, 0.06, 0.14, 0.88));
+            draw_rectangle_lines(p.x - 20.0, p.y - sprite_sz * 0.56 - 16.0, 40.0, 15.0, 1.0, SKYBLUE);
+            draw_text("YOU", p.x - 13.0, p.y - sprite_sz * 0.56 - 4.5, 13.0, SKYBLUE);
+        }
 
         // Place fighter name + mass bar BELOW fighter so it never collides with top banners!
         let mass_u = (d.mass_kg / d.max_mass_kg).clamp(0.0, 1.0) as f32;
@@ -1341,9 +1576,9 @@ impl Game {
         );
 
         let controls_line = match self.mode {
-            Mode::Boxing => "1-5 MORPH | WASD MOVE | MOUSE AIM | SPACE STRIKE | F MEMETIC PULSE | TAB DEBRIEF",
-            Mode::Tidal => "A INWARD TUG | D OUTWARD TUG | Q/E TIME | Z/X ZOOM | R RESET | TAB GALAXY",
-            Mode::Intercept => "W/S THRUST | SHIFT OVERDRIVE | SPACE FIRE | F HAWKING EMP | 4/5/6 WEAPON | TAB GALAXY",
+            Mode::Boxing => "WASD MOVE | LMB/SPACE STRIKE | RMB/F MEMETIC PULSE | 1-5 MORPH FORM | TAB GALAXY",
+            Mode::Tidal => "A PULL DWARF INTO BH (SHRED!) | D PUSH OUTWARD | Q/E TIME SPEED | TAB GALAXY",
+            Mode::Intercept => "WASD MOVE | MOUSE AIM | LMB/SPACE FIRE | RMB/SHIFT BOOST | F EMP | 4/5/6 WEAPON | TAB GALAXY",
         };
         draw_text(
             &clip_str(controls_line, top_w - 22.0, 13.5),
@@ -1569,6 +1804,15 @@ impl Game {
             let ry = start_y + 12.0 + i as f32 * row_h;
             draw_text(label, 20.0, ry, 13.8, Color::new(0.68, 0.76, 0.88, 0.95));
             draw_text(&clip_str(val, box_w - 116.0, 13.8), 118.0, ry, 13.8, *col);
+        }
+
+        // 3.5 CLICKABLE BOTTOM ACTION BAR (weapon / morph / tug / FX / return pills!)
+        let mouse = vec2(mouse_position().0, mouse_position().1);
+        for (rect, lbl, col, active) in self.combat_bar_pills() {
+            let hov = rect.contains(mouse);
+            let border = if hov || active { WHITE } else { col };
+            draw_arcade_panel(rect.x, rect.y, rect.w, rect.h, border, if hov || active { 0.96 } else { 0.80 });
+            draw_text(lbl, rect.x + 7.0, rect.y + 16.5, 12.2, if hov || active { WHITE } else { col });
         }
 
         // 4. CLEAN BOTTOM FOOTER (zero overlap with telemetry!)
@@ -2400,14 +2644,45 @@ async fn run_game(args: Vec<String>) {
                     audio.play_sfx(SfxKind::UiSelect, 0.0);
                 }
 
-                let intercept = is_key_pressed(KeyCode::Key1);
-                let tidal = is_key_pressed(KeyCode::Key2);
+                overworld.update(dt);
+                let ui_action = overworld.take_ui_action();
+                if let Some(action) = ui_action {
+                    match action {
+                        OverworldUiAction::OpenCampaigns => {
+                            audio.play_sfx(SfxKind::UiSelect, 0.0);
+                            screen = Screen::CampaignSelect;
+                        }
+                        OverworldUiAction::OpenBestiary => {
+                            audio.play_sfx(SfxKind::UiSelect, 0.0);
+                            screen = Screen::Bestiary;
+                        }
+                        OverworldUiAction::OpenMergerLab => {
+                            audio.play_sfx(SfxKind::UiSelect, 0.0);
+                            if merger_lab.is_none() {
+                                merger_lab = Some(EmbeddedMergerLab::new(
+                                    CompactScenario::BinaryNeutronStarMerger,
+                                    if cfg!(target_arch = "wasm32") { 384 } else { 576 },
+                                ));
+                            }
+                            screen = Screen::MergerLab;
+                        }
+                        OverworldUiAction::LaunchIntercept
+                        | OverworldUiAction::LaunchTidal
+                        | OverworldUiAction::LaunchBoxing => {}
+                    }
+                }
+
+                let intercept = is_key_pressed(KeyCode::Key1)
+                    || ui_action == Some(OverworldUiAction::LaunchIntercept);
+                let tidal = is_key_pressed(KeyCode::Key2)
+                    || ui_action == Some(OverworldUiAction::LaunchTidal);
                 let guf = is_key_pressed(KeyCode::Key4);
                 let escort = is_key_pressed(KeyCode::Key5);
                 let halo = is_key_pressed(KeyCode::Key6);
-                let boxing = is_key_pressed(KeyCode::Key7);
+                let boxing = is_key_pressed(KeyCode::Key7)
+                    || ui_action == Some(OverworldUiAction::LaunchBoxing);
 
-                if boxing {
+                if screen == Screen::Galaxy && boxing {
                     let site = overworld
                         .selected_tactical_site()
                         .or_else(|| overworld.current_ship_site());
@@ -2416,7 +2691,7 @@ async fn run_game(args: Vec<String>) {
                     active_mission = None;
                     screen = Screen::Combat;
                     audio.play_sfx(SfxKind::MorphShift, 0.0);
-                } else if intercept || tidal || guf || escort || halo {
+                } else if screen == Screen::Galaxy && (intercept || tidal || guf || escort || halo) {
                     let kind = if guf {
                         TacticalKind::GufDefense
                     } else if escort {
@@ -2470,26 +2745,8 @@ async fn run_game(args: Vec<String>) {
                         screen = Screen::Combat;
                         audio.play_sfx(SfxKind::BossRoar, 0.0);
                     }
-                } else {
-                    overworld.update(dt);
-                    if let Some(action) = overworld.take_ui_action() {
-                        audio.play_sfx(SfxKind::UiSelect, 0.0);
-                        match action {
-                            OverworldUiAction::OpenCampaigns => screen = Screen::CampaignSelect,
-                            OverworldUiAction::OpenBestiary => screen = Screen::Bestiary,
-                            OverworldUiAction::OpenMergerLab => {
-                                if merger_lab.is_none() {
-                                    merger_lab = Some(EmbeddedMergerLab::new(
-                                        CompactScenario::BinaryNeutronStarMerger,
-                                        576,
-                                    ));
-                                }
-                                screen = Screen::MergerLab;
-                            }
-                        }
-                    }
                 }
-                overworld.draw_with_audio(&telemetry);
+                overworld.draw_with_audio(&atlas, &telemetry);
             }
 
             Screen::CampaignSelect => {
@@ -2588,12 +2845,14 @@ async fn run_game(args: Vec<String>) {
             }
 
             Screen::Combat => {
-                let return_key = if game.mode == Mode::Boxing {
-                    is_key_pressed(KeyCode::Tab)
-                } else {
-                    is_key_pressed(KeyCode::Key3) || is_key_pressed(KeyCode::Tab)
-                };
+                let return_key = game.return_to_galaxy
+                    || if game.mode == Mode::Boxing {
+                        is_key_pressed(KeyCode::Tab)
+                    } else {
+                        is_key_pressed(KeyCode::Key3) || is_key_pressed(KeyCode::Tab)
+                    };
                 if return_key {
+                    game.return_to_galaxy = false;
                     if !game.demo_preview {
                         if game.mode == Mode::Boxing {
                             overworld.boxing_result(game.boxing.debrief());
@@ -2616,9 +2875,16 @@ async fn run_game(args: Vec<String>) {
                     if is_key_pressed(KeyCode::P) {
                         combat_fx.core.waves.inject_ring_wave(0.5, 0.5, 7.0, 2.2, 2.6, [0.35, 0.92, 1.0]);
                     }
-                    game.input(&audio, overworld.campaign_id, overworld.campaign.active_chapter);
-                    game.advance(dt, &audio);
-                    game.sync_combat_fx(&mut combat_fx, (dt as f32).clamp(0.001, 0.05));
+                    game.input(
+                        &audio,
+                        overworld.campaign_id,
+                        overworld.campaign.active_chapter,
+                        &mut combat_fx,
+                    );
+                    if !game.return_to_galaxy {
+                        game.advance(dt, &audio);
+                        game.sync_combat_fx(&mut combat_fx, (dt as f32).clamp(0.001, 0.05));
+                    }
                 }
                 game.draw(&atlas, &telemetry, &combat_fx);
             }

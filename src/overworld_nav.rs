@@ -18,6 +18,7 @@ use crate::overworld::{
     self,Front,GalacticNavModel,MAP_EXTENT_LY,ORION_OUTBREAK,
     SectorStatus,SOL,WAYPOINTS,
 };
+use crate::pixel_sprites::{MonsterId,SpriteAtlas,ANIM_FRAMES};
 use crate::synth_audio::AudioTelemetry;
 use crate::V2;
 use crate::strategy::{StrategicState,Project,Faction,TacticalKind,TacticalOutcome};
@@ -31,6 +32,9 @@ pub enum OverworldUiAction {
     OpenCampaigns,
     OpenBestiary,
     OpenMergerLab,
+    LaunchIntercept,
+    LaunchTidal,
+    LaunchBoxing,
 }
 
 const TEX_SIZE:u16=1152;
@@ -319,6 +323,9 @@ pub struct OverworldNav {
     encounter_notice:Option<String>,
     convoy_origin:Option<usize>,
     pending_ui_action:Option<OverworldUiAction>,
+    follow_ship:bool,
+    ui_time_s:f32,
+    last_click_site:Option<(usize,f32)>,
 }
 impl Default for OverworldNav{
     fn default()->Self{Self::new()}
@@ -331,21 +338,41 @@ impl OverworldNav{
             &blight_image(Front::new(100_000.0),&strategy));
         base.set_filter(FilterMode::Linear);
         blight.set_filter(FilterMode::Linear);
+        let model=GalacticNavModel::default();
         Self{
-            model:GalacticNavModel::default(),
+            center:model.position,
+            model,
             strategy,
             campaign_id:CampaignId::WickerDynasty,
             campaign:CampaignProgress::new(CampaignId::WickerDynasty),
             strategy_visible:true,
-            center:V2::new(-500.0,-8_000.0),
-            zoom:1.0,base,blight,
+            zoom:2.65,base,blight,
             last_front_bucket:100,last_territory_revision:0,
-            grid:true,local_grid:false,show_blight:true,
+            grid:true,local_grid:true,show_blight:true,
             show_help:false,selected:Some(SOL),
             selected_name:Some("SOL / ORION SPUR"),
-            dragging:None,encounter_notice:None,convoy_origin:None,
+            dragging:None,
+            encounter_notice:Some("CLICK ANY STAR + ENTER (OR DOUBLE-CLICK) TO FLY AT 0.76c".into()),
+            convoy_origin:None,
             pending_ui_action:None,
+            follow_ship:true,
+            ui_time_s:0.0,
+            last_click_site:None,
         }
+    }
+    pub fn hero_sprite_and_name(&self) -> (MonsterId, &'static str, &'static str) {
+        match self.campaign_id {
+            CampaignId::WickerDynasty => (MonsterId::DrummerCruiser, "SS TAGOMI", "CAPT. WICKER"),
+            CampaignId::HarrowingOfAmicus => (MonsterId::AlfonsoVishnu, "ALFONSO VISHNU", "SUPER-BORG"),
+            CampaignId::PerseusGotterdammerung => (MonsterId::DrummerCruiser, "PERSEUS SPEAR", "TITAN VANGUARD"),
+            CampaignId::WhiteDwarfShotgun => (MonsterId::SauronoidDragon, "FLEIK & TAGOMI", "KUIPER PATROL"),
+            CampaignId::BigRippersEschaton => (MonsterId::AlfonsoVishnu, "GORDIAN RUNNER", "6 ARCHETYPES"),
+        }
+    }
+    pub fn focus_ship(&mut self, zoom_level: f32) {
+        self.center = self.model.position;
+        self.zoom = zoom_level.clamp(0.8, 10.0);
+        self.follow_ship = true;
     }
     pub fn load_campaign(&mut self, id: CampaignId) {
         let (nav, strat, prog) = build_campaign(id);
@@ -355,14 +382,16 @@ impl OverworldNav{
         self.strategy = strat;
         self.campaign_id = id;
         self.campaign = prog;
-        self.center = cam_center;
-        self.zoom = cam_zoom;
-        self.local_grid = matches!(id, CampaignId::HarrowingOfAmicus | CampaignId::WhiteDwarfShotgun);
+        self.center = self.model.position;
+        let _ = cam_center;
+        self.zoom = cam_zoom.max(2.35);
+        self.follow_ship = true;
+        self.local_grid = true;
         self.selected = self.model.destination;
         let site = spec.start_site.min(WAYPOINTS.len() - 1);
         self.selected_name = Some(WAYPOINTS[site].name);
         self.convoy_origin = None;
-        self.encounter_notice = Some(format!("CAMPAIGN LOADED: {}", spec.title));
+        self.encounter_notice = Some(format!("CAMPAIGN: {} — DOUBLE-CLICK ANY STAR TO FLY", spec.title));
         self.last_front_bucket = -1;
         self.last_territory_revision = u64::MAX;
         self.refresh_occupation();
@@ -386,6 +415,29 @@ impl OverworldNav{
     }
     fn map_width(&self)->f32{
         (screen_width()-self.panel_width()).max(440.0)
+    }
+    fn focus_ship_button_rect(&self)->Rect{
+        let mw=self.map_width();
+        Rect::new((mw-426.0).max(346.0),46.0,104.0,24.0)
+    }
+    fn galaxy_view_button_rect(&self)->Rect{
+        let mw=self.map_width();
+        Rect::new((mw-316.0).max(456.0),46.0,108.0,24.0)
+    }
+    fn pause_clock_button_rect(&self)->Rect{
+        let mw=self.map_width();
+        Rect::new((mw-202.0).max(570.0),46.0,106.0,24.0)
+    }
+    fn briefing_buttons(&self)->(Rect,Rect,Rect,Rect){
+        let x=20.0;
+        let y=screen_height()-162.0;
+        let w=(self.map_width()-40.0).max(350.0);
+        let by=y+8.0;
+        let fly_r=Rect::new(x+w-176.0,by,164.0,26.0);
+        let rkm_r=Rect::new(x+w-316.0,by+34.0,102.0,24.0);
+        let tid_r=Rect::new(x+w-208.0,by+34.0,96.0,24.0);
+        let box_r=Rect::new(x+w-106.0,by+34.0,94.0,24.0);
+        (fly_r,rkm_r,tid_r,box_r)
     }
     fn campaign_button_rect(&self)->Rect{
         let mw=self.map_width();
@@ -490,6 +542,7 @@ impl OverworldNav{
     }
     pub fn update(&mut self,seconds:f64){
         let dt=seconds.clamp(0.0,0.10);
+        self.ui_time_s += dt as f32;
         let shift=is_key_down(KeyCode::LeftShift)||is_key_down(KeyCode::RightShift);
         if is_key_pressed(KeyCode::T){self.strategy_visible=!self.strategy_visible;}
         if is_key_pressed(KeyCode::N){
@@ -628,14 +681,16 @@ impl OverworldNav{
             self.show_help=!self.show_help;
         }
         if is_key_pressed(KeyCode::C){
-            self.center=V2::default();self.zoom=1.0;
+            self.center=V2::default();self.zoom=1.0;self.follow_ship=false;
         }
         if is_key_pressed(KeyCode::O){
             self.center=ORION_OUTBREAK;
             self.zoom=2.5;
+            self.follow_ship=false;
         }
         if is_key_pressed(KeyCode::F){
-            self.focus_frontier();
+            self.focus_ship(3.1);
+            self.local_grid=true;
         }
         if is_key_pressed(KeyCode::Z){
             self.zoom=(self.zoom*0.85).max(0.50);
@@ -652,15 +707,19 @@ impl OverworldNav{
             self.zoom.max(0.5) as f64;
         if is_key_down(KeyCode::A)||is_key_down(KeyCode::Left){
             self.center.x-=pan_speed;
+            self.follow_ship=false;
         }
         if is_key_down(KeyCode::D)||is_key_down(KeyCode::Right){
             self.center.x+=pan_speed;
+            self.follow_ship=false;
         }
         if is_key_down(KeyCode::W)||is_key_down(KeyCode::Up){
             self.center.y+=pan_speed;
+            self.follow_ship=false;
         }
         if is_key_down(KeyCode::S)||is_key_down(KeyCode::Down){
             self.center.y-=pan_speed;
+            self.follow_ship=false;
         }
         let mouse=vec2(mouse_position().0,mouse_position().1);
         if is_mouse_button_down(MouseButton::Right) &&
@@ -669,6 +728,7 @@ impl OverworldNav{
                 let s=self.pixels_per_ly() as f64;
                 self.center.x-=(mouse.x-last.x) as f64/s;
                 self.center.y+=(mouse.y-last.y) as f64/s;
+                self.follow_ship=false;
             }
             self.dragging=Some(mouse);
         }else{self.dragging=None;}
@@ -677,20 +737,64 @@ impl OverworldNav{
             let camp_btn=self.campaign_button_rect();
             let best_btn=self.bestiary_button_rect();
             let merg_btn=self.merger_button_rect();
+            let ship_btn=self.focus_ship_button_rect();
+            let gal_btn=self.galaxy_view_button_rect();
+            let pause_btn=self.pause_clock_button_rect();
+            let (fly_btn,rkm_btn,tid_btn,box_btn)=self.briefing_buttons();
+            let has_briefing=self.selected.and_then(|p|self.strategy.nearest(p,500.0)).is_some();
+
             if camp_btn.contains(mouse) {
                 self.pending_ui_action=Some(OverworldUiAction::OpenCampaigns);
             }else if best_btn.contains(mouse) {
                 self.pending_ui_action=Some(OverworldUiAction::OpenBestiary);
             }else if merg_btn.contains(mouse) {
                 self.pending_ui_action=Some(OverworldUiAction::OpenMergerLab);
+            }else if ship_btn.contains(mouse) {
+                self.focus_ship(3.2);
+                self.report_notice("CAMERA LOCKED ON YOUR FLAGSHIP");
+            }else if gal_btn.contains(mouse) {
+                self.center=V2::default();
+                self.zoom=1.0;
+                self.follow_ship=false;
+                self.report_notice("FULL MILKY WAY VIEW — WATCH BLIGHT EXPANSION");
+            }else if pause_btn.contains(mouse) {
+                self.model.paused=!self.model.paused;
+            }else if has_briefing && fly_btn.contains(mouse) {
+                if self.model.depart(0.76) {
+                    self.model.paused=false;
+                    self.follow_ship=true;
+                    self.encounter_notice=Some("RELATIVISTIC BURN ENGAGED (0.76c) — FOLLOWING SHIP".into());
+                }
+            }else if has_briefing && rkm_btn.contains(mouse) {
+                self.pending_ui_action=Some(OverworldUiAction::LaunchIntercept);
+            }else if has_briefing && tid_btn.contains(mouse) {
+                self.pending_ui_action=Some(OverworldUiAction::LaunchTidal);
+            }else if has_briefing && box_btn.contains(mouse) {
+                self.pending_ui_action=Some(OverworldUiAction::LaunchBoxing);
             }else if let Some(index)=self.waypoint_at(mouse){
+                let is_double=self.last_click_site
+                    .is_some_and(|(prev,t)| prev==index && (self.ui_time_s - t) < 0.45);
+                self.last_click_site=Some((index,self.ui_time_s));
                 self.selected=Some(WAYPOINTS[index].pos);
                 self.selected_name=Some(WAYPOINTS[index].name);
+                self.model.choose(WAYPOINTS[index].pos);
+                if is_double {
+                    if self.model.depart(0.76) {
+                        self.model.paused=false;
+                        self.follow_ship=true;
+                        self.encounter_notice=Some(format!("DEPARTING @ 0.76c -> {}", self.site_label(index)));
+                    }
+                }else{
+                    let dist=(WAYPOINTS[index].pos-self.model.position).len();
+                    if dist>500.0 {
+                        self.encounter_notice=Some(format!("SELECTED {} ({:.0} ly) — DOUBLE-CLICK OR [ENTER] TO FLY", self.site_label(index), dist));
+                    }else{
+                        self.encounter_notice=Some(format!("DOCKED AT {} — CLICK [1 FLEET] [2 TIDAL] OR [7 BOXING]", self.site_label(index)));
+                    }
+                }
             }else{
                 self.selected=Some(self.screen_to_world(mouse));
                 self.selected_name=None;
-            }
-            if self.pending_ui_action.is_none(){
                 if let Some(selected)=self.selected{
                     self.model.choose(selected);
                 }
@@ -698,7 +802,9 @@ impl OverworldNav{
         }
         if is_key_pressed(KeyCode::Enter) {
             if self.model.depart(0.76){
-                self.encounter_notice=None;
+                self.model.paused=false;
+                self.follow_ship=true;
+                self.encounter_notice=Some("RELATIVISTIC FLIGHT ACTIVE (0.76c)".into());
             }
         }
         if is_key_pressed(KeyCode::Backspace){
@@ -707,6 +813,10 @@ impl OverworldNav{
             self.selected_name=None;
         }
         self.model.tick(dt);
+        if self.follow_ship {
+            let alpha=(dt * 5.0).clamp(0.05, 0.35);
+            self.center += (self.model.position - self.center) * alpha;
+        }
         if self.model.year<self.strategy.year {
             // Historical rewind clears orders but preserves the user's AI settings.
             let autonomy=self.strategy.blight_autonomy;
@@ -897,40 +1007,91 @@ impl OverworldNav{
                 draw_circle(p.x,p.y,3.0,color);
             }
         }
+        // Explicitly label the red Orion Outbreak ground-zero marker so it's never mistaken for the player!
         let p=self.world_to_screen(ORION_OUTBREAK);
-        draw_circle(p.x,p.y,3.1,Color::new(0.99,0.31,0.24,0.96));
-        draw_circle_lines(p.x,p.y,10.0,1.0,
-            Color::new(0.91,0.24,0.24,0.45));
+        draw_circle(p.x,p.y,3.2,Color::new(0.99,0.24,0.22,0.96));
+        draw_circle_lines(p.x,p.y,10.0,1.1,Color::new(0.94,0.22,0.24,0.55));
+        if p.x>20.0 && p.x<self.map_width()-110.0 && p.y>90.0 && p.y<screen_height()-60.0 {
+            draw_rectangle(p.x+10.0,p.y+2.0,96.0,15.0,Color::new(0.06,0.01,0.02,0.78));
+            shadow_text("BLIGHT ZERO",p.x+14.0,p.y+13.0,11.5,REDDIM);
+        }
     }
-    fn draw_travel(&self){
+    fn draw_travel(&self, atlas: Option<&SpriteAtlas>){
         let pos=self.world_to_screen(self.model.position);
+        let pulse=(self.ui_time_s*4.2).sin()*0.5+0.5;
         if let Some(target)=self.model.destination {
             let end=self.world_to_screen(target);
             let delta=end-pos;
-            let steps=(delta.length()/12.0).ceil().min(350.0) as usize;
-            for i in 0..steps {
-                if i%3==2{continue;}
-                let a=i as f32/steps.max(1) as f32;
-                let b=(i+1) as f32/steps.max(1) as f32;
-                draw_line(pos.x+delta.x*a,pos.y+delta.y*a,
-                    pos.x+delta.x*b,pos.y+delta.y*b,1.2,
-                    Color::new(0.54,0.87,0.98,0.64));
+            let len_px=delta.length();
+            if len_px>4.0 {
+                let steps=(len_px/12.0).ceil().min(350.0) as usize;
+                let phase_shift=((self.ui_time_s*6.0) as usize)%3;
+                for i in 0..steps {
+                    if (i+phase_shift)%3==2{continue;}
+                    let a=i as f32/steps.max(1) as f32;
+                    let b=(i+1) as f32/steps.max(1) as f32;
+                    draw_line(pos.x+delta.x*a,pos.y+delta.y*a,
+                        pos.x+delta.x*b,pos.y+delta.y*b,2.0,
+                        Color::new(0.36,0.92,1.0,0.82));
+                }
+                // Route distance + ETA callout at corridor midpoint
+                let dist_ly=(target-self.model.position).len();
+                if dist_ly>250.0 && len_px>70.0 {
+                    let mid=(pos+end)*0.5;
+                    let txt=format!("{:.0} ly · {:.0} yr @0.76c", dist_ly, dist_ly/0.76);
+                    let tw=measure_text(&txt,None,12,1.0).width+12.0;
+                    draw_rectangle(mid.x-tw*0.5,mid.y-18.0,tw,17.0,Color::new(0.02,0.06,0.12,0.88));
+                    draw_rectangle_lines(mid.x-tw*0.5,mid.y-18.0,tw,17.0,1.0,CYAN);
+                    shadow_text(&txt,mid.x-tw*0.5+6.0,mid.y-5.5,12.0,CYAN);
+                }
             }
-            draw_circle_lines(end.x,end.y,9.0,1.2,CYAN);
-            draw_circle(end.x,end.y,2.0,CYAN);
+            draw_circle_lines(end.x,end.y,11.0+pulse*3.0,1.8,CYAN);
+            draw_circle(end.x,end.y,2.8,GOLD);
         }
+
+        // Compute ship flight heading (faces destination or north when docked)
         let heading=if let Some(leg)=self.model.travel{
             (leg.destination-leg.position()).normalized()
-        }else{V2::new(0.0,1.0)};
-        let forward=vec2(heading.x as f32,-heading.y as f32);
-        let normal=vec2(-forward.y,forward.x);
-        draw_circle(pos.x,pos.y,13.0,
-            Color::new(0.11,0.47,0.68,0.11));
-        draw_triangle(pos+forward*11.0,
-            pos-forward*6.0+normal*5.0,
-            pos-forward*6.0-normal*5.0,CYAN);
-        draw_circle_lines(pos.x,pos.y,13.0,1.0,
-            Color::new(0.52,0.85,0.96,0.60));
+        }else if let Some(dest)=self.model.destination{
+            let d=dest-self.model.position;
+            if d.len()>10.0 { d.normalized() } else { V2::new(1.0,0.0) }
+        }else{V2::new(1.0,0.0)};
+        let screen_ang=(-heading.y).atan2(heading.x) as f32;
+        let (hero_id, ship_name, _) = self.hero_sprite_and_name();
+
+        // Luminous gold-cyan beacon aura so YOU are unmistakable from any zoom level!
+        draw_circle(pos.x,pos.y,22.0+pulse*4.0,Color::new(0.14,0.72,1.0,0.16));
+        draw_circle_lines(pos.x,pos.y,20.0+pulse*3.5,1.8,lerp_color(CYAN,GOLD,pulse));
+        if self.model.travel.is_some() {
+            // Relativistic warp wake behind cruising flagship
+            let back=vec2(-heading.x as f32,heading.y as f32);
+            draw_line(pos.x,pos.y,pos.x+back.x*34.0,pos.y+back.y*34.0,4.5,Color::new(0.32,0.92,1.0,0.45));
+            draw_line(pos.x,pos.y,pos.x+back.x*22.0,pos.y+back.y*22.0,2.2,WHITE);
+        }
+
+        let anim=((self.ui_time_s*8.0) as usize)%ANIM_FRAMES;
+        if let Some(at)=atlas {
+            let draw_sz=(36.0 + self.zoom.min(4.0)*3.5).clamp(36.0, 52.0);
+            let rot=if matches!(hero_id, MonsterId::AlfonsoVishnu) {
+                (self.ui_time_s*1.5).sin()*0.08
+            }else{
+                screen_ang
+            };
+            at.draw_monster(hero_id, anim, pos, draw_sz, rot, WHITE);
+        }else{
+            let forward=vec2(heading.x as f32,-heading.y as f32);
+            let normal=vec2(-forward.y,forward.x);
+            draw_triangle(pos+forward*13.0,pos-forward*7.0+normal*6.0,pos-forward*7.0-normal*6.0,CYAN);
+        }
+
+        // Crisp unmistakable "YOU · <SHIP>" badge right above the player flagship!
+        let tag=format!("YOU · {ship_name}");
+        let tw=measure_text(&tag,None,13,1.0).width+14.0;
+        let tx=pos.x-tw*0.5;
+        let ty=pos.y-36.0;
+        draw_rectangle(tx,ty,tw,18.0,Color::new(0.02,0.06,0.14,0.92));
+        draw_rectangle_lines(tx,ty,tw,18.0,1.2,GOLD);
+        shadow_text(&tag,tx+7.0,ty+13.0,13.0,GOLD);
     }
     fn draw_logo(&self,audio:&AudioTelemetry){
         let x=22.0;let y=42.0;
@@ -954,10 +1115,13 @@ impl OverworldNav{
         shadow_text(self.campaign_id.spec().era_label,
             x,y+26.0,13.5,translucent(accent,0.88));
 
-        // Top-right clickable arcade buttons on the map canvas
+        // Top-right clickable arcade & camera navigation buttons on the map canvas
         let camp_btn=self.campaign_button_rect();
         let best_btn=self.bestiary_button_rect();
         let merg_btn=self.merger_button_rect();
+        let ship_btn=self.focus_ship_button_rect();
+        let gal_btn=self.galaxy_view_button_rect();
+        let pause_btn=self.pause_clock_button_rect();
         let mouse=vec2(mouse_position().0,mouse_position().1);
         for (rect,label,col) in [
             (camp_btn,"[F1] CAMPAIGNS (5)",GOLD),
@@ -968,6 +1132,17 @@ impl OverworldNav{
             let border=if hov {WHITE} else {col};
             draw_arcade_panel(rect.x,rect.y,rect.w,rect.h,border,if hov {0.96} else {0.86});
             draw_text(label,rect.x+7.0,rect.y+20.0,13.5,if hov {WHITE} else {col});
+        }
+        let clock_lbl=if self.model.paused { "[SPACE] PLAY" } else { "[SPACE] PAUSE" };
+        for (rect,label,col,active) in [
+            (ship_btn,"[F] ZOOM YOU",GOLD,self.follow_ship),
+            (gal_btn,"[C] FULL GALAXY",CYAN,!self.follow_ship && self.zoom<=1.25),
+            (pause_btn,clock_lbl,if self.model.paused { MAGENTA_UI } else { BONE },self.model.paused),
+        ]{
+            let hov=rect.contains(mouse);
+            let border=if hov || active { WHITE } else { col };
+            draw_arcade_panel(rect.x,rect.y,rect.w,rect.h,border,if hov || active { 0.95 } else { 0.80 });
+            draw_text(label,rect.x+7.0,rect.y+16.5,12.0,if hov || active { WHITE } else { col });
         }
     }
     fn panel_line(&self,text:&str,x:f32,y:f32,size:f32,tone:Color){
@@ -990,7 +1165,7 @@ impl OverworldNav{
         out.push_str("...");
         out
     }
-    fn draw_sidebar(&self,audio:&AudioTelemetry){
+    fn draw_sidebar(&self,atlas:Option<&SpriteAtlas>,audio:&AudioTelemetry){
         let sh=screen_height();
         let right=self.map_width();
         let w=screen_width()-right;
@@ -1011,15 +1186,32 @@ impl OverworldNav{
         let inner_w=(w-26.0).max(200.0);
         // Responsive typography so ZERO overlap ever occurs from 600px to 1440px height!
         let compact=sh<760.0;
-        let fs=if compact {14.5} else {16.5};
-        let hdr=if compact {16.0} else {18.5};
-        let step=if compact {17.5} else {22.0};
+        let fs=if compact {14.0} else {16.0};
+        let hdr=if compact {15.5} else {18.0};
+        let step=if compact {16.8} else {21.0};
 
-        let mut y=if compact {26.0} else {32.0};
-        shadow_text("GALACTIC NAVIGATION",x,y,if compact {19.0} else {22.0},BONE);
-        y+=step*0.95;
-        self.panel_line(&Self::clip_text(self.campaign_id.spec().title,inner_w,fs-1.0),x,y,fs-1.0,accent);
-        y+=step*1.2;
+        // Personified Hero Command Portrait Card right at top of sidebar!
+        let (hero_id, ship_name, pilot_name) = self.hero_sprite_and_name();
+        let card_h=if compact { 58.0 } else { 66.0 };
+        draw_arcade_panel(x-4.0, 10.0, inner_w+8.0, card_h, GOLD, 0.92);
+        if let Some(at)=atlas {
+            let anim=((self.ui_time_s*7.0) as usize)%ANIM_FRAMES;
+            at.draw_monster(hero_id, anim, vec2(x+26.0, 10.0+card_h*0.5), if compact { 46.0 } else { 54.0 }, 0.0, WHITE);
+        }
+        let tx=x+56.0;
+        let tw=(inner_w-56.0).max(120.0);
+        shadow_text(&Self::clip_text(&format!("YOU: {ship_name}"), tw, 15.0), tx, 27.0, 15.0, GOLD);
+        self.panel_line(&Self::clip_text(&format!("{pilot_name} // {}", self.campaign_id.spec().title), tw, 12.0), tx, 43.0, 12.0, accent);
+        let loc_status=if let Some(leg)=self.model.travel {
+            format!("FLYING 0.76c · REM {:.0} yr", leg.remaining_yr())
+        }else if let Some(idx)=self.current_ship_site() {
+            format!("DOCKED AT {}", self.site_label(idx))
+        }else{
+            "IN DEEP INTERSTELLAR SPACE".into()
+        };
+        self.panel_line(&Self::clip_text(&loc_status, tw, 12.5), tx, 59.0, 12.5, CYAN);
+
+        let mut y=10.0+card_h+step*1.05;
 
         self.panel_line(&format!("CLOCK  T+{:>7.0} yr ({:.0}/s)",self.model.year,self.model.rate_yr_per_second),x,y,fs,GOLD);
         y+=step;
@@ -1168,11 +1360,31 @@ impl OverworldNav{
             opts.push_str("  7 BOXING");
             opts
         };
-        let head=Self::clip_text(&format!("CAMPAIGN TARGET: {dname}"),w-24.0,18.0);
-        let line1=Self::clip_text(&state,w-24.0,15.0);
-        shadow_text(&head,x+12.0,y+22.0,18.0,GOLD);
-        shadow_text(&line1,x+12.0,y+43.0,15.0,
+        let head=Self::clip_text(&format!("TARGET: {dname}"),w-200.0,17.5);
+        let line1=Self::clip_text(&state,w-340.0,14.0);
+        shadow_text(&head,x+12.0,y+22.0,17.5,GOLD);
+        shadow_text(&line1,x+12.0,y+43.0,14.0,
             if onboard&&self.strategy.tactical_ready(site){CYAN}else{BONE});
+
+        // Direct clickable Flight & Tactical Combat buttons inside the briefing card!
+        let (fly_r, rkm_r, tid_r, box_r)=self.briefing_buttons();
+        let mouse=vec2(mouse_position().0,mouse_position().1);
+        let fly_lbl=if onboard { "AT SYSTEM (DOCKED)" } else { "FLY HERE [ENTER]" };
+        let fly_col=if onboard { BONE } else { CYAN };
+        let fly_hov=fly_r.contains(mouse) && !onboard;
+        draw_arcade_panel(fly_r.x,fly_r.y,fly_r.w,fly_r.h,if fly_hov { WHITE } else { fly_col },if fly_hov { 0.96 } else { 0.85 });
+        draw_text(fly_lbl,fly_r.x+10.0,fly_r.y+17.5,13.0,if fly_hov { WHITE } else { fly_col });
+
+        for (rect,lbl,col) in [
+            (rkm_r,"[1] FLEET",CYAN),
+            (tid_r,"[2] TIDAL",GOLD),
+            (box_r,"[7] BOXING",MAGENTA_UI),
+        ]{
+            let hov=rect.contains(mouse);
+            draw_arcade_panel(rect.x,rect.y,rect.w,rect.h,if hov { WHITE } else { col },if hov { 0.96 } else { 0.84 });
+            draw_text(lbl,rect.x+8.0,rect.y+16.5,12.5,if hov { WHITE } else { col });
+        }
+
         let detail=if let Some((eta,beams,power))=self.strategy.incoming_guf(site){
             (format!("INBOUND GUF {} BEAMS / {:.0} ATTACK / ETA T+{:.0} / WARD {:.1}",
                 beams,power,eta,s.guf_ward),REDDIM)
@@ -1192,7 +1404,7 @@ impl OverworldNav{
             (format!("INDUSTRY {:.1} / DEFENSE {:.1} / REARM {:.0} galactic yr",
                 s.industry,s.defense,rearm),BLUE)
         };
-        shadow_text(&Self::clip_text(&detail.0,w-24.0,14.5),x+12.0,y+63.0,14.5,detail.1);
+        shadow_text(&Self::clip_text(&detail.0,w-340.0,13.5),x+12.0,y+63.0,13.5,detail.1);
     }
     fn timeline(&self){
         let x=22.0;
@@ -1220,18 +1432,21 @@ impl OverworldNav{
         draw_circle(px,y,2.4,WHITE);
     }
     pub fn draw(&self){
-        self.draw_with_audio(&AudioTelemetry::default());
+        self.draw_inner(None,&AudioTelemetry::default());
     }
-    pub fn draw_with_audio(&self,audio:&AudioTelemetry){
+    pub fn draw_with_audio(&self,atlas:&SpriteAtlas,audio:&AudioTelemetry){
+        self.draw_inner(Some(atlas),audio);
+    }
+    fn draw_inner(&self,atlas:Option<&SpriteAtlas>,audio:&AudioTelemetry){
         clear_background(BG);
         self.draw_textures();
         self.draw_galactic_grid();
         self.draw_local_grid();
         self.draw_waypoints();
-        self.draw_travel();
+        self.draw_travel(atlas);
         self.draw_logo(audio);
         self.draw_episode_banner();
-        self.draw_sidebar(audio);
+        self.draw_sidebar(atlas,audio);
         self.draw_mission_briefing();
         self.timeline();
         if self.show_help {
